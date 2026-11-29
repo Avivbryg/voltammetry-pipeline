@@ -44,6 +44,71 @@ def test_output_names_are_unique():
     assert names[paths[0]][1]['anion'] == 'Acetate'
 
 
+# ---- preflight: finding peaks without windows ----
+
+import numpy as np            # noqa: E402
+import tempfile               # noqa: E402
+import cv_preflight           # noqa: E402
+
+
+def _cycle(with_anodic=True, n=4001, s=0.015):
+    half = n // 2
+    E = np.concatenate([np.linspace(1.0, 1.6, half), np.linspace(1.6, 1.0, n - half)])
+    fwd = np.arange(n) < half
+    up = 0.5 * np.exp(-((E - 1.42) / s) ** 2) if with_anodic else 0.8 * (E - 1.0)
+    I = np.where(fwd, 0.01 + up, -0.01 - 0.4 * np.exp(-((E - 1.33) / s) ** 2))
+    return E, I
+
+
+def test_locate_peak_position_and_width():
+    E, I = _cycle()
+    e, w, _ = cv_preflight.locate_peak(E, I, 'fwd')
+    assert abs(e - 1.42) < 2e-3
+    assert abs(w - 2 * 0.015 * np.sqrt(np.log(2))) < 2e-3      # FWHM of the Gaussian
+    e, w, _ = cv_preflight.locate_peak(E, I, 'bwd')
+    assert abs(e - 1.33) < 2e-3
+
+
+def test_locate_peak_none_when_current_only_rises():
+    E, I = _cycle(with_anodic=False)
+    assert cv_preflight.locate_peak(E, I, 'fwd') is None
+    assert cv_preflight.locate_peak(E, I, 'bwd') is not None
+
+
+def test_sample_cycles():
+    assert cv_preflight.sample_cycles([1, 2]) == [1, 2]
+    first, mid, last = cv_preflight.sample_cycles(list(range(1, 1001)))
+    assert first == 1 and mid in (500, 501) and last == 1000
+
+
+# ---- keeping earlier results, combined table ----
+
+def test_archive_previous_keeps_files():
+    d = tempfile.mkdtemp()
+    csv_p = os.path.join(d, 'A_B_C_D_E.csv')
+    open(csv_p, 'w').write('file,cycle\nx,1\n')
+    open(csv_p[:-4] + '.settings.json', 'w').write('{"batch_run": "2026-01-02T03:04:05"}')
+    rel = cv_batch.archive_previous(csv_p)
+    assert rel == os.path.join('_previous', '2026-01-02T03-04-05')
+    assert not os.path.exists(csv_p)
+    assert sorted(os.listdir(os.path.join(d, rel))) == ['A_B_C_D_E.csv', 'A_B_C_D_E.settings.json']
+    assert cv_batch.archive_previous(csv_p) == ''      # nothing left to keep
+
+
+def test_write_combined_union_of_columns():
+    d = tempfile.mkdtemp()
+    os.makedirs(os.path.join(d, '_batch'))
+    open(os.path.join(d, 'a.csv'), 'w').write('file,cycle,x\nf1,1,0.5\n')
+    open(os.path.join(d, 'b.csv'), 'w').write('file,cycle,y\nf2,7,2\n')
+    summ = [{'output': 'a.csv', 'status': 'analyzed', 'anion': 'Nitrate'},
+            {'output': 'b.csv', 'status': 'analyzed', 'anion': 'Acetate'}]
+    p = cv_batch.write_combined(d, summ)
+    lines = open(p).read().splitlines()
+    assert lines[0] == 'experiment,anion,station,electrode,meas,laborant,file,cycle,x,y'
+    assert lines[1] == 'a,Nitrate,,,,,f1,1,0.5,'
+    assert lines[2] == 'b,Acetate,,,,,f2,7,,2'
+
+
 if __name__ == '__main__':
     tests = [f for n, f in sorted(globals().items()) if n.startswith('test_')]
     for f in tests:
