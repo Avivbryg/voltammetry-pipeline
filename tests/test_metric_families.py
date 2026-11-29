@@ -380,6 +380,75 @@ def test_integration_windows_and_shared_cap_window():
     assert abs(_row(gaussian_cycle(), off)['Qa_cap_raw']) < 1e-6
 
 
+# ---- plausibility checks ----
+
+def _flags(curve, sel=None, **ctx_kw):
+    sel = sel or _with(lambda s: None)
+    ctx = mf.CycleContext(file='q.mpt', cycle=1, curves={'raw': curve, 'corr': curve},
+                          **{**mf.shared_settings(sel), **ctx_kw})
+    row = mf.analyze_cycle(ctx, mf.build_families(sel))
+    return ctx.flags, row
+
+
+def test_clean_cycle_has_no_warnings():
+    flags, _ = _flags(gaussian_cycle())
+    assert flags == [], flags
+
+
+def test_quality_adds_no_columns_by_default():
+    assert mf.quality_enabled(mf.builtin_preset('Default'))
+    assert mf.selection_columns(mf.builtin_preset('Default')) == LEGACY_COLUMNS
+
+
+def test_peak_at_window_edge():
+    flags, _ = _flags(gaussian_cycle(), an_window=(1.30, 1.40))   # anodic peak is at 1.42
+    assert ('peak_edge', 'anodic_E_raw') in {(k, s) for k, s, _ in flags}
+
+
+def test_onset_before_window_flag():
+    sel = mf.default_selection()
+    sel['families']['onset']['variants']['abs'].update(
+        on=True, params={'thresholds_mA': [0.05], 'min_run': None, 'window': [1.45, 1.55]})
+    flags, row = _flags(kinked_cycle(), sel)
+    assert np.isnan(row['onset_abs0p05mA_raw'])
+    assert ('onset_window', 'onset_abs0p05mA_raw') in {(k, s) for k, s, _ in flags}
+
+
+def test_value_checks_on_a_row():
+    ctx = mf.CycleContext(file='q.mpt', cycle=1, curves={'raw': gaussian_cycle(), 'corr': None})
+    row = {'Qc_cap_raw': 0.1, 'Qa_cap_raw': 0.5, 'Qa_cap_corr': -0.2, 'Qa_lin_raw': -0.1,
+           'QcQa_lin_raw': 3.0, 'cap_Ihalf_raw': -0.01, 'cap_Ifwd_raw': 0.0, 'cap_Ibwd_raw': 0.02,
+           'raw_I_fwd_1p7': np.nan, 'raw_I_fwd_1p5': 0.3}
+    mf.plausibility_checks(ctx, row, qcqa_max=1.5, min_points=10)
+    got = {(k, s) for k, s, _ in ctx.flags}
+    assert got == {('charge_sign', 'Qc_cap_raw'), ('oer_flip', 'Qa_cap_corr'),
+                   ('charge_sign', 'Qa_lin_raw'), ('ratio', 'QcQa_lin_raw'),
+                   ('capacitive', 'cap_Ihalf_raw'), ('target_outside', '1.7 V')}, got
+
+
+def test_few_points_in_window():
+    flags, _ = _flags(gaussian_cycle(), an_window=(1.40, 1.4005))
+    assert ('few_points', 'anodic window') in {(k, s) for k, s, _ in flags}
+
+
+def test_flag_columns():
+    sel = _with(lambda s: s['families']['quality']['variants']['flags'].update(on=True))
+    cols = mf.selection_columns(sel)
+    assert cols[-len(mf.CHECK_KEYS) - 1:] == [f'flag_{k}' for k in mf.CHECK_KEYS] + ['flag_count']
+    _, row = _flags(gaussian_cycle(), sel, an_window=(1.30, 1.40))
+    # (cutting the anodic window also cuts Qa, so QcQa is flagged too - correctly)
+    assert row['flag_peak_edge'] == 1 and row['flag_ratio'] == 1 and row['flag_count'] >= 2
+    _, row = _flags(gaussian_cycle(), sel)
+    assert row['flag_count'] == 0
+
+
+def test_quality_off_gives_no_warnings():
+    sel = _with(lambda s: s['families']['quality'].update(on=False))
+    assert not mf.quality_enabled(sel)
+    flags, _ = _flags(gaussian_cycle(), sel, an_window=(1.30, 1.40))
+    assert not [f for f in flags if f[0] == 'peak_edge']
+
+
 if __name__ == '__main__':
     tests = [f for n, f in sorted(globals().items()) if n.startswith('test_')]
     for f in tests:
