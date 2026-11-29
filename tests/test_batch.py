@@ -150,6 +150,16 @@ def test_skip_patterns():
     assert [os.path.basename(p) for p in found] == ['A_B_1_UOS-night_X.mpt']
 
 
+def test_cycle_without_sweep_is_skipped():
+    # EC-Lab's cycle 0 in some files: rows of zeros, no potential sweep
+    z = np.zeros(106)
+    st = cv_core.default_settings()
+    assert cv_core.cycle_context(z, z, z, False, 'x', 0, st, mf.default_selection()) is None
+    E, I = _cycle()
+    assert cv_core.cycle_context(E, I, np.arange(E.size) * 0.1, False, 'x', 1, st,
+                                 mf.default_selection()) is not None
+
+
 if __name__ == '__main__':
     tests = [f for n, f in sorted(globals().items()) if n.startswith('test_')]
     for f in tests:
