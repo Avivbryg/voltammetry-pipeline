@@ -784,7 +784,18 @@ PEAKS = MetricFamily(
                 'the ratio Ia/|Ic|, the peak separation dEp = Epa - Epc, the half-wave '
                 'potential E1/2 = (Epa + Epc) / 2 and the width of each peak (FWHM).',
     curves=('raw', 'corr'),
-    variants=[Variant('positions', 'Peak potentials and currents'),
+    variants=[Variant('positions', 'Peak potentials and currents',
+                      params={'an_window': None, 'cath_window': None},
+                      param_spec={
+                          'an_window': ParamSpec(
+                              'Anodic peak window (V vs RHE)', 'range_auto',
+                              help='Forward-sweep maximum is searched here. Empty = the window '
+                                   'in the main window. Also the default window of onset, peak '
+                                   'integration and the quality checks.'),
+                          'cath_window': ParamSpec(
+                              'Cathodic peak window (V vs RHE)', 'range_auto',
+                              help='Backward-sweep minimum is searched here. Empty = the window '
+                                   'in the main window. Saved with the preset.')}),
               Variant('ratio', 'Current ratio Ia/|Ic|'),
               Variant('dEp', 'Peak separation dEp'),
               Variant('Ehalf', 'Half-wave potential E1/2 = (Epa + Epc) / 2', default_on=False),
@@ -1579,6 +1590,21 @@ def settings_record(selection, preset, run_settings, columns, files, n_rows, ver
 
 
 def shared_settings(sel):
-    """Settings of one family that other families use, for CycleContext."""
+    """Settings of one family that other families use, for CycleContext:
+    the capacitive window, and the peak windows when they are set in the
+    Metrics panel (otherwise the program's own windows apply)."""
     fams = normalize_selection(sel)['families']
-    return {'cap_window': tuple(fams['capacitive']['variants']['mean']['params']['window'])}
+    out = {'cap_window': tuple(fams['capacitive']['variants']['mean']['params']['window'])}
+    pos = fams['peaks']['variants']['positions']['params']
+    if pos.get('an_window'):
+        out['an_window'] = tuple(pos['an_window'])
+    if pos.get('cath_window'):
+        out['cath_window'] = tuple(pos['cath_window'])
+    return out
+
+
+def effective_windows(sel, settings):
+    """(anodic, cathodic) peak windows used for `settings` and selection `sel`."""
+    sh = shared_settings(sel)
+    return (tuple(sh.get('an_window') or settings['anodic_window_V']),
+            tuple(sh.get('cath_window') or settings['cathodic_window_V']))

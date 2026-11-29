@@ -44,6 +44,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument('files', nargs='+')
     ap.add_argument('--preset', default='Default')
+    ap.add_argument('--selection', help='a .json metric selection instead of --preset')
     ap.add_argument('--smoothing', default='none', choices=sorted(SMOOTHING))
     a = ap.parse_args()
     files = []
@@ -54,7 +55,11 @@ def main():
     work = tempfile.mkdtemp(prefix='cv_batch_cmp_')
     settings = cv_core.default_settings()
     settings['smoothing'] = SMOOTHING[a.smoothing]
-    selection = mf.builtin_preset(a.preset)
+    if a.selection:
+        selection = mf.normalize_selection(json.load(open(a.selection, encoding='utf-8')))
+        a.preset = os.path.basename(a.selection)
+    else:
+        selection = mf.builtin_preset(a.preset)
     sel_f, set_f = os.path.join(work, 'sel.json'), os.path.join(work, 'set.json')
     json.dump(selection, open(sel_f, 'w'))
     json.dump(settings, open(set_f, 'w'))

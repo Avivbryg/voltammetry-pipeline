@@ -388,13 +388,13 @@ def cycle_context(E, I, t, is_ocv, file, cycle, settings, selection, smoother=No
         if E_c is not None and len(E_c) >= 5:
             corr = mf.Curve(E=E_c, I=I_c, t=raw.t[m_c])
 
+    kw = {'an_window': tuple(settings['anodic_window_V']),
+          'cath_window': tuple(settings['cathodic_window_V'])}
+    kw.update(mf.shared_settings(selection))   # windows set in the Metrics panel win
     return mf.CycleContext(
         file=file, cycle=int(cycle), curves={'raw': raw, 'corr': corr},
-        an_window=tuple(settings['anodic_window_V']),
-        cath_window=tuple(settings['cathodic_window_V']),
         junction_range=mf.JUNCTION_RANGE, onset_min_run=int(settings.get('onset_min_run') or 4),
-        smooth_derivatives=smoother or derivative_smoother(settings),
-        **mf.shared_settings(selection))
+        smooth_derivatives=smoother or derivative_smoother(settings), **kw)
 
 
 # =================== One file ===================

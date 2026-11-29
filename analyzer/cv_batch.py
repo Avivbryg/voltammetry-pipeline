@@ -18,6 +18,7 @@ record, ready for CV Explorer.
              selection file (default: Default)
 --force      analyze again even if an up-to-date result exists
 --top-only   only the files directly in the source folder, not in subfolders
+--skip PAT   leave out files whose name matches PAT ("*DEINTER*"); repeatable
 
 Output folder:
   <name>.csv, <name>.settings.json   one pair per experiment. <name> follows
@@ -45,6 +46,7 @@ are only read, never changed.
 
 import argparse
 import csv
+import fnmatch
 import json
 import os
 import re
@@ -67,9 +69,10 @@ META_COLS = ['experiment', 'anion', 'station', 'electrode', 'meas', 'laborant']
 
 # ---------------- finding files and naming them ----------------
 
-def find_data_files(sources, exclude=None, recursive=True):
+def find_data_files(sources, exclude=None, recursive=True, skip=()):
     """Every CV data file under the given folders / files, sorted.
-    recursive=False: only the files directly in each folder."""
+    recursive=False: only the files directly in each folder.
+    skip: file-name patterns to leave out (e.g. '*DEINTER*')."""
     exclude = os.path.abspath(exclude) if exclude else None
     out = []
     for src in sources:
@@ -85,6 +88,8 @@ def find_data_files(sources, exclude=None, recursive=True):
                 dirs[:] = []
             for fn in sorted(files):
                 p = os.path.join(root, fn)
+                if any(fnmatch.fnmatch(fn.lower(), pat.lower()) for pat in skip):
+                    continue
                 if cv_core.is_cv_data_file(p):
                     out.append(p)
     return out
@@ -261,14 +266,15 @@ def run_one(path, out_csv, meta, settings, selection, preset, cycles, force, run
 # ---------------- the whole batch ----------------
 
 def run_batch(sources, out_dir, settings=None, selection=None, preset='Default',
-              cycles=None, workers=None, force=False, progress=None, recursive=True):
+              cycles=None, workers=None, force=False, progress=None, recursive=True,
+              skip=()):
     """Analyze every CV file under `sources` into `out_dir`. `progress(done,
     total, summary)` is called after each file. Returns the list of
     summaries (also written to _batch/experiments.csv)."""
     settings = settings or cv_core.default_settings()
     selection = mf.normalize_selection(selection or mf.builtin_preset('Default'))
     os.makedirs(out_dir, exist_ok=True)
-    paths = find_data_files(sources, exclude=out_dir, recursive=recursive)
+    paths = find_data_files(sources, exclude=out_dir, recursive=recursive, skip=skip)
     names = output_names(paths, _source_root(sources))
     workers = max(1, int(workers or (os.cpu_count() or 2) - 1))
     run_id = time.strftime('%Y-%m-%dT%H:%M:%S')
@@ -378,12 +384,14 @@ def load_selection(preset):
 
 def preflight_main(a, settings, selection, cycles, t0):
     import cv_preflight
-    paths = find_data_files(a.sources, exclude=a.out, recursive=not a.top_only)
+    paths = find_data_files(a.sources, exclude=a.out, recursive=not a.top_only, skip=a.skip)
     names = output_names(paths, _source_root(a.sources))
     print(f"Preflight: {len(paths)} file(s), {a.sample} cycle(s) each ...", flush=True)
     results = cv_preflight.run_preflight(paths, names, settings, selection, cycles,
                                          a.sample, a.workers or None)
-    lines = cv_preflight.report(results, settings, cycles)
+    an_w, ca_w = mf.effective_windows(selection, settings)   # Metrics windows win
+    lines = cv_preflight.report(results, dict(settings, anodic_window_V=list(an_w),
+                                              cathodic_window_V=list(ca_w)), cycles)
     print('\n'.join(lines))
     bdir = os.path.join(a.out, BATCH_DIR)
     os.makedirs(bdir, exist_ok=True)
@@ -411,6 +419,8 @@ def main(argv=None):
     ap.add_argument('--preset', default='Default')
     ap.add_argument('--workers', type=int, default=0, help='parallel processes (default: cores - 1)')
     ap.add_argument('--force', action='store_true')
+    ap.add_argument('--skip', action='append', default=[], metavar='PATTERN',
+                    help='leave out files whose name matches, e.g. "*DEINTER*" (repeatable)')
     ap.add_argument('--top-only', action='store_true',
                     help='only the files directly in the source folder(s), not in subfolders')
     ap.add_argument('--ref', default='RHE', help='reference electrode (as in the program)')
@@ -435,7 +445,8 @@ def main(argv=None):
               f"{s['output']}", flush=True)
 
     res = run_batch(a.sources, a.out, settings, selection, preset, cycles,
-                    a.workers or None, a.force, progress, recursive=not a.top_only)
+                    a.workers or None, a.force, progress, recursive=not a.top_only,
+                    skip=a.skip)
     n_rows = sum(s['rows'] for s in res)
     failed = [s for s in res if s['status'].startswith('FAILED')]
     bdir = os.path.join(a.out, BATCH_DIR)
