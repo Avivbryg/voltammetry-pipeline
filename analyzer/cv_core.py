@@ -16,7 +16,7 @@ import numpy as np
 import metric_families as mf
 
 # Written into the settings record of every export (program and batch).
-VERSION = '9.1'
+VERSION = '9.2'
 
 try:
     from scipy.signal import savgol_filter
@@ -350,6 +350,8 @@ def derivative_smoother(settings):
 
 
 # =================== One cycle ===================
+MIN_SWEEP_V = 0.01   # a "cycle" whose potential spans less than this is not a CV cycle
+
 def cycle_context(E, I, t, is_ocv, file, cycle, settings, selection, smoother=None):
     """CycleContext for one cycle, or None if the cycle has too few points.
 
@@ -370,6 +372,11 @@ def cycle_context(E, I, t, is_ocv, file, cycle, settings, selection, smoother=No
     if m0 < 5:
         return None
     E0, I0, t0 = E_rhe[:m0], I[:m0], t[:m0]
+    # No potential sweep (e.g. EC-Lab's cycle 0: a block of zero rows at the
+    # start of some files): not a cycle, nothing to analyze.
+    fin = E0[np.isfinite(E0)]
+    if fin.size < 5 or float(np.ptp(fin)) < MIN_SWEEP_V:
+        return None
 
     I_corr = None
     if not is_ocv:
