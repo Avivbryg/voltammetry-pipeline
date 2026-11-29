@@ -3307,6 +3307,21 @@ PARAM_HELP = [
      "ושל d²I/dE² הגדול ביותר (הכיפוף החד ביותר, היכן שהעלייה מתחילה). משתמש בהחלקת "
      "הנגזרות."),
 
+    ('section', "Peak shape (Metrics… > Peaks)", "צורת הפיקים (Metrics… > Peaks)"),
+    ('Ehalf_raw',
+     "Half-wave potential E½ = (Epa + Epc) / 2: an estimate of the formal potential of the "
+     "redox couple, often steadier from cycle to cycle than either peak.",
+     "פוטנציאל חצי-גל E½ = (Epa + Epc) / 2: הערכה של הפוטנציאל הפורמלי של זוג החמצון-חיזור, "
+     "לרוב יציב יותר בין מחזורים מכל אחד מהפיקים לבדו."),
+    ('FWHM_an_raw, FWHM_cath_raw',
+     "Width of the anodic peak (forward sweep) and of the cathodic peak (backward sweep) at "
+     "half their height, in V, after a straight baseline between the window ends. Blank when "
+     "the peak is not entirely inside its window (the current at a window end is already "
+     "above half the peak height), since the width would then be wrong.",
+     "רוחב הפיק האנודי (סריקה קדימה) והקתודי (סריקה אחורה) בחצי גובהם, ב-V, אחרי קו בסיס "
+     "ישר בין קצות החלון. ריק כשהפיק לא נמצא כולו בתוך החלון (הזרם בקצה החלון כבר מעל "
+     "מחצית גובה הפיק), כי אז הרוחב היה שגוי."),
+
     ('section', "Capacitive current and peak charge (Metrics…)",
      "זרם קיבולי ומטען הפיקים (Metrics…)"),
     ('', "Both families are off in the Default preset; switch them on under Metrics…. "
