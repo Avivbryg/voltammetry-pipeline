@@ -225,9 +225,11 @@ def summary(cross, chg, target, params):
         fin = rs.dropna()
         med = float(fin.median()) if len(fin) else np.nan
         same = int((np.sign(fin) == np.sign(med)).sum()) if len(fin) and med == med else 0
+        # out of every N looked at: an N without a correlation (too few
+        # experiments with a value) counts against consistency
         row = {'group': g, 'param': p, 'derived_from_target': p in derived,
-               'median_r': med, 'same_sign': f"{same}/{len(fin)}",
-               'consistency': same / len(fin) if len(fin) else 0.0,
+               'median_r': med, 'same_sign': f"{same}/{len(rs)}",
+               'consistency': same / len(rs) if len(rs) else 0.0,
                'min_q': float(sub['q'].min()) if sub['q'].notna().any() else np.nan}
         for n, r in rs.items():
             row[f'r@{n}'] = r
