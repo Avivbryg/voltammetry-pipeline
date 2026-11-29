@@ -3486,6 +3486,12 @@ class ParamHelpWindow(tk.Toplevel):
         # The values of the current metric selection, so the guide matches
         # the columns that will be exported.
         fams = mf.normalize_selection(getattr(a, 'metric_selection', None))['families']
+        # peak windows set in the Metrics panel replace the main window's
+        sh = mf.shared_settings(getattr(a, 'metric_selection', None))
+        if sh.get('an_window'):
+            an = f"{sh['an_window'][0]:g}-{sh['an_window'][1]:g} V"
+        if sh.get('cath_window'):
+            cath = f"{sh['cath_window'][0]:g}-{sh['cath_window'][1]:g} V"
         targets = fams['fixedE']['variants']['targets']['params']['targets']
         junc = fams['junction']['variants']['range']['params']['range'] or JUNCTION_RANGE
         return dict(an=an, cath=cath,
@@ -5668,8 +5674,12 @@ class CVApp:
         tv.column('cycle', width=60, anchor='center', stretch=False)
         tv.tag_configure('warn', background='#fff1c2')
         if hasattr(self, 'metrics_label'):
+            sh = mf.shared_settings(self.metric_selection)
+            win = "".join(f"  ·  {k} window {w[0]:g}-{w[1]:g} V (Metrics)"
+                          for k, w in (('anodic', sh.get('an_window')),
+                                       ('cathodic', sh.get('cath_window'))) if w)
             self.metrics_label.config(
-                text=f"Metrics: {self.metric_preset_label()}  ·  {len(cols) - 2} columns")
+                text=f"Metrics: {self.metric_preset_label()}  ·  {len(cols) - 2} columns{win}")
 
     def open_metrics_panel(self):
         MetricsDialog(self)

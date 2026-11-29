@@ -124,6 +124,32 @@ def test_names_already_in_pattern_are_kept():
     assert names[paths[2]][0] == 'Hydroxide_UOS_D_33423_DEINTER'
 
 
+# ---- peak windows from the Metrics panel, skipping files ----
+
+import metric_families as mf   # noqa: E402
+
+
+def test_metrics_windows_override_program_windows():
+    E, I = _cycle()
+    t = np.arange(E.size) * 0.1
+    st = cv_core.default_settings()                       # cathodic 1.25-1.40
+    sel = mf.default_selection()
+    ctx = cv_core.cycle_context(E, I, t, False, 'x', 1, st, sel)
+    assert ctx.cath_window == (1.25, 1.40)                # empty field: program window
+    sel['families']['peaks']['variants']['positions']['params']['cath_window'] = [1.20, 1.40]
+    ctx = cv_core.cycle_context(E, I, t, False, 'x', 1, st, sel)
+    assert ctx.cath_window == (1.20, 1.40) and ctx.an_window == (1.35, 1.50)
+    assert mf.effective_windows(sel, st) == ((1.35, 1.50), (1.20, 1.40))
+
+
+def test_skip_patterns():
+    d = tempfile.mkdtemp()
+    for fn in ('A_B_1_UOS-night_X.mpt', 'Hydroxide_UOS_D_33423_DEINTER.mpt'):
+        open(os.path.join(d, fn), 'w').write('x')
+    found = cv_batch.find_data_files([d], skip=['*deinter*'])
+    assert [os.path.basename(p) for p in found] == ['A_B_1_UOS-night_X.mpt']
+
+
 if __name__ == '__main__':
     tests = [f for n, f in sorted(globals().items()) if n.startswith('test_')]
     for f in tests:
