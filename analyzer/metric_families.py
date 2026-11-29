@@ -248,7 +248,7 @@ def onset_percentiles(E, I, e_low, e_high, percentiles=(5, 10, 15, 25), forward_
     E = np.asarray(E, dtype=float)
     I = np.asarray(I, dtype=float)
     if len(E) < 5:
-        return {f'onset_E_p{p}': np.nan for p in percentiles}
+        return {f'onset_E_p{_ekey(p)}': np.nan for p in percentiles}
 
     if forward_only:
         idx_sw = int(np.argmax(E))  # switching potential index
@@ -257,7 +257,7 @@ def onset_percentiles(E, I, e_low, e_high, percentiles=(5, 10, 15, 25), forward_
 
     m = (E >= e_low) & (E <= e_high) & np.isfinite(E) & np.isfinite(I)
     if np.sum(m) < 5:
-        return {f'onset_E_p{p}': np.nan for p in percentiles}
+        return {f'onset_E_p{_ekey(p)}': np.nan for p in percentiles}
 
     Ew = E[m]
     Iw = I[m]
@@ -270,13 +270,13 @@ def onset_percentiles(E, I, e_low, e_high, percentiles=(5, 10, 15, 25), forward_
     Imin = float(np.nanmin(Iw))
     Imax = float(np.nanmax(Iw))
     if not np.isfinite(Imin) or not np.isfinite(Imax) or (Imax <= Imin):
-        return {f'onset_E_p{p}': np.nan for p in percentiles}
+        return {f'onset_E_p{_ekey(p)}': np.nan for p in percentiles}
 
     res = {}
     for p in percentiles:
         thr = Imin + (float(p)/100.0) * (Imax - Imin)
         idxs = np.where(Iw >= thr)[0]
-        res[f'onset_E_p{p}'] = float(Ew[idxs[0]]) if len(idxs) else np.nan
+        res[f'onset_E_p{_ekey(p)}'] = float(Ew[idxs[0]]) if len(idxs) else np.nan
 
     return res
 
@@ -293,7 +293,7 @@ def onset_k_sigma(E, I, e_low, e_high, ks=(2, 3, 4, 5, 8, 12, 15, 20),
     E = np.asarray(E, dtype=float)
     I = np.asarray(I, dtype=float)
 
-    out = {f'onset_E_k{int(k)}': np.nan for k in ks}
+    out = {f'onset_E_k{_ekey(k)}': np.nan for k in ks}
     if len(E) < 10:
         return out
 
@@ -342,7 +342,7 @@ def onset_k_sigma(E, I, e_low, e_high, ks=(2, 3, 4, 5, 8, 12, 15, 20),
             if a:
                 run += 1
                 if run >= min_run:
-                    out[f'onset_E_k{int(k)}'] = float(Ew[i - min_run + 1])
+                    out[f'onset_E_k{_ekey(k)}'] = float(Ew[i - min_run + 1])
                     break
             else:
                 run = 0
@@ -397,11 +397,27 @@ class CycleContext:
 # ===================== Family definition =====================
 
 @dataclass
+class ParamSpec:
+    """One user setting of a variant, as the Metrics panel edits it.
+
+    kind: 'numbers' (list of floats), 'range' (two floats, low < high),
+          'int_auto' (whole number >= 1, or empty = the program's setting).
+    lo / hi: allowed bounds for every number (exclusive), or None.
+    """
+    label: str
+    kind: str
+    help: str = ''
+    lo: Optional[float] = None
+    hi: Optional[float] = None
+
+
+@dataclass
 class Variant:
     key: str
     label: str
     params: dict = field(default_factory=dict)
     default_on: bool = True
+    param_spec: Dict[str, ParamSpec] = field(default_factory=dict)
 
 
 @dataclass
@@ -474,9 +490,9 @@ CHARGE = MetricFamily(
 
 def _onset_columns(v, curve):
     if v.key == 'percentile':
-        return [f'onset_{curve}_E_p{p}' for p in v.params['percentiles']]
+        return [f'onset_{curve}_E_p{_ekey(p)}' for p in v.params['percentiles']]
     if v.key == 'ksigma':
-        return [f'onset_{curve}_E_k{int(k)}' for k in v.params['ks']]
+        return [f'onset_{curve}_E_k{_ekey(k)}' for k in v.params['ks']]
     raise KeyError(v.key)
 
 
@@ -484,15 +500,17 @@ def _onset_compute(ctx, v, curve):
     c = ctx.curve(curve)
     lo, hi = ctx.an_window
     if v.key == 'percentile':
-        res = onset_percentiles(c.E, c.I, lo, hi, percentiles=tuple(v.params['percentiles']))
-        return {f'onset_{curve}_E_p{p}': res.get(f'onset_E_p{p}', np.nan)
-                for p in v.params['percentiles']}
+        ps = tuple(v.params['percentiles'])
+        res = onset_percentiles(c.E, c.I, lo, hi, percentiles=ps)
+        return {f'onset_{curve}_E_p{_ekey(p)}': res.get(f'onset_E_p{_ekey(p)}', np.nan)
+                for p in ps}
     if v.key == 'ksigma':
+        ks = tuple(v.params['ks'])
         min_run = v.params.get('min_run') or ctx.onset_min_run
-        res = onset_k_sigma(c.E, c.I, lo, hi, ks=tuple(v.params['ks']), forward_only=True,
+        res = onset_k_sigma(c.E, c.I, lo, hi, ks=ks, forward_only=True,
                             min_run=min_run, smooth=ctx.smooth_derivatives)
-        return {f'onset_{curve}_E_k{int(k)}': res.get(f'onset_E_k{int(k)}', np.nan)
-                for k in v.params['ks']}
+        return {f'onset_{curve}_E_k{_ekey(k)}': res.get(f'onset_E_k{_ekey(k)}', np.nan)
+                for k in ks}
     raise KeyError(v.key)
 
 
@@ -502,10 +520,25 @@ ONSET = MetricFamily(
                 'by a percentile of the current range, or by the integral of positive '
                 'curvature rising k standard deviations above its baseline.',
     curves=('raw', 'corr'),
-    variants=[Variant('percentile', 'Percentile of I range',
-                      params={'percentiles': [5, 10, 15, 25]}),
-              Variant('ksigma', 'Curvature k*sigma',
-                      params={'ks': [2, 3, 4, 5, 8, 12, 15, 20], 'min_run': None})],
+    variants=[
+        Variant('percentile', 'Percentile of I range',
+                params={'percentiles': [5, 10, 15, 25]},
+                param_spec={'percentiles': ParamSpec(
+                    'Percentiles (%)', 'numbers', lo=0, hi=100,
+                    help='Onset = first E where I >= I_min + p% of (I_max - I_min) '
+                         'inside the anodic window. One column per value.')}),
+        Variant('ksigma', 'Curvature k*sigma',
+                params={'ks': [2, 3, 4, 5, 8, 12, 15, 20], 'min_run': None},
+                param_spec={
+                    'ks': ParamSpec(
+                        'k values', 'numbers', lo=0,
+                        help='Onset = first E where the integral of positive d2I/dE2 '
+                             'stays above baseline mean + k*std. One column per value.'),
+                    'min_run': ParamSpec(
+                        'Points in a row', 'int_auto',
+                        help='How many consecutive points must stay above the threshold. '
+                             'Empty = the program setting (Onset min run).')}),
+    ],
     compute=_onset_compute, columns=_onset_columns)
 
 
@@ -530,7 +563,11 @@ FIXED_E = MetricFamily(
     description='Forward, backward and forward-minus-backward current at set potentials '
                 '(V vs RHE), interpolated on each branch of the scan.',
     curves=('raw',),
-    variants=[Variant('targets', 'Fixed potentials', params={'targets': list(TARGET_E)})],
+    variants=[Variant('targets', 'Fixed potentials', params={'targets': list(TARGET_E)},
+                      param_spec={'targets': ParamSpec(
+                          'Potentials (V vs RHE)', 'numbers',
+                          help='Three columns per potential: forward, backward, '
+                               'forward minus backward. Empty if the scan does not reach it.')})],
     compute=_fixedE_compute, columns=_fixedE_columns)
 
 
@@ -551,7 +588,10 @@ JUNCTION = MetricFamily(
     description='Potential inside the junction range where the forward and backward '
                 'currents meet, with the currents there.',
     curves=('raw',),
-    variants=[Variant('range', 'Junction', params={'range': None})],
+    variants=[Variant('range', 'Junction', params={'range': list(JUNCTION_RANGE)},
+                      param_spec={'range': ParamSpec(
+                          'Search range (V vs RHE)', 'range',
+                          help='Low and high potential, e.g. 1.30, 1.37.')})],
     compute=_junction_compute,
     columns=lambda v, curve: [f"{curve}_{k}" for k in _JUNCTION_KEYS])
 
@@ -601,3 +641,193 @@ def analyze_cycle(ctx, families=None):
             ctx.errors.append(f"{ctx.file} cycle {ctx.cycle}: {fam.label} "
                               f"({v.label}, {curve}) failed: {e}")
     return row
+
+
+# ===================== Selection: what the user chose to compute =====================
+#
+# A selection is plain JSON, so it can be stored as a preset in the settings
+# file and written into the settings record next to every export:
+#
+#   {"families": {
+#       "<family key>": {"on": bool, "curves": ["raw", "corr"],
+#                        "variants": {"<variant key>": {"on": bool,
+#                                                       "params": {...}}}},
+#       ...}}
+#
+# Families and variants missing from a stored selection get their defaults,
+# and unknown ones are dropped, so presets survive added or removed families.
+
+import copy as _copy
+import datetime as _datetime
+
+FAMILY_BY_KEY = {f.key: f for f in METRIC_FAMILIES}
+
+
+def default_selection(families=None):
+    """Every family and variant with the values used so far (the Default preset)."""
+    families = METRIC_FAMILIES if families is None else families
+    return {'families': {
+        fam.key: {
+            'on': True,
+            'curves': list(fam.curves),
+            'variants': {v.key: {'on': bool(v.default_on), 'params': _copy.deepcopy(v.params)}
+                         for v in fam.variants},
+        } for fam in families}}
+
+
+def normalize_selection(sel, families=None):
+    """A complete, clean copy of `sel`: defaults for anything missing,
+    unknown families / variants / params / curves dropped."""
+    families = METRIC_FAMILIES if families is None else families
+    out = default_selection(families)
+    src = sel.get('families', {}) if isinstance(sel, dict) else {}
+    for fam in families:
+        s = src.get(fam.key)
+        if not isinstance(s, dict):
+            continue
+        d = out['families'][fam.key]
+        d['on'] = bool(s.get('on', d['on']))
+        if isinstance(s.get('curves'), list):
+            d['curves'] = [c for c in fam.curves if c in s['curves']]
+        for v in fam.variants:
+            sv = (s.get('variants') or {}).get(v.key)
+            if not isinstance(sv, dict):
+                continue
+            dv = d['variants'][v.key]
+            dv['on'] = bool(sv.get('on', dv['on']))
+            for name, val in (sv.get('params') or {}).items():
+                if name in dv['params']:
+                    dv['params'][name] = _copy.deepcopy(val)
+    return out
+
+
+def build_families(sel, families=None):
+    """The families to compute for `sel`, in registry order: only families
+    that are on, with only their chosen curves and variants, each variant
+    carrying the chosen parameter values."""
+    families = METRIC_FAMILIES if families is None else families
+    sel = normalize_selection(sel, families)
+    out = []
+    for fam in families:
+        s = sel['families'][fam.key]
+        if not s['on']:
+            continue
+        curves = tuple(c for c in fam.curves if c in s['curves'])
+        variants = [Variant(v.key, v.label,
+                            params=_copy.deepcopy(s['variants'][v.key]['params']),
+                            default_on=v.default_on, param_spec=v.param_spec)
+                    for v in fam.variants if s['variants'][v.key]['on']]
+        if curves and variants:
+            out.append(MetricFamily(fam.key, fam.label, fam.description, curves,
+                                    variants, fam.compute, fam.columns))
+    return out
+
+
+def selection_columns(sel):
+    return all_columns(build_families(sel))
+
+
+def same_selection(a, b):
+    return normalize_selection(a) == normalize_selection(b)
+
+
+# ---- Built-in presets ----
+
+def _quick_selection():
+    sel = default_selection()
+    fams = sel['families']
+    fams['onset']['on'] = False
+    fams['junction']['on'] = False
+    fams['peaks']['variants']['ratio']['on'] = False
+    fams['fixedE']['variants']['targets']['params']['targets'] = [1.4, 1.45, 1.5]
+    return sel
+
+
+BUILTIN_PRESETS = {
+    'Default': default_selection,   # every parameter, with the values used so far
+    'Quick': _quick_selection,      # peaks, charge and a few fixed potentials
+}
+
+
+def builtin_preset(name):
+    return BUILTIN_PRESETS[name]()
+
+
+# ---- Parameter text <-> values (for the Metrics panel) ----
+
+def format_param(spec, value):
+    if spec.kind == 'numbers':
+        return ', '.join(f"{float(x):g}" for x in value)
+    if spec.kind == 'range':
+        return f"{float(value[0]):g}, {float(value[1]):g}"
+    if spec.kind == 'int_auto':
+        return '' if value in (None, '') else str(int(value))
+    return str(value)
+
+
+def _numbers(text):
+    parts = [p for p in text.replace(';', ',').replace(' ', ',').split(',') if p.strip()]
+    vals = []
+    for p in parts:
+        try:
+            vals.append(float(p))
+        except ValueError:
+            raise ValueError(f"'{p}' is not a number")
+    return vals
+
+
+def parse_param(spec, text):
+    """Value for `text` typed in the panel, or ValueError with a short reason."""
+    text = (text or '').strip()
+    if spec.kind == 'numbers':
+        vals = _numbers(text)
+        if not vals:
+            raise ValueError("give at least one value")
+        for x in vals:
+            if (spec.lo is not None and x <= spec.lo) or (spec.hi is not None and x >= spec.hi):
+                lo = '-inf' if spec.lo is None else f"{spec.lo:g}"
+                hi = 'inf' if spec.hi is None else f"{spec.hi:g}"
+                raise ValueError(f"{x:g} is outside ({lo}, {hi})")
+        keys = [_ekey(x) for x in vals]
+        dup = sorted({f"{x:g}" for x, k in zip(vals, keys) if keys.count(k) > 1})
+        if dup:
+            raise ValueError("value given twice: " + ", ".join(dup))
+        # whole numbers stay ints, so a stored preset reads naturally
+        return [int(x) if float(x).is_integer() else x for x in vals]
+    if spec.kind == 'range':
+        vals = _numbers(text)
+        if len(vals) != 2 or not vals[0] < vals[1]:
+            raise ValueError("give two values, low then high")
+        return vals
+    if spec.kind == 'int_auto':
+        if text == '':
+            return None
+        try:
+            n = int(text)
+        except ValueError:
+            raise ValueError("a whole number, or empty")
+        if n < 1:
+            raise ValueError("at least 1")
+        return n
+    raise ValueError(f"unknown kind {spec.kind}")
+
+
+# ---- Settings record (sidecar next to every export) ----
+
+def sidecar_path(csv_path):
+    base = csv_path[:-4] if csv_path.lower().endswith('.csv') else csv_path
+    return base + '.settings.json'
+
+
+def settings_record(selection, preset, run_settings, columns, files, n_rows, version):
+    """What produced an export, as a JSON-ready dict."""
+    return {
+        'program': 'CV Analyzer',
+        'version': version,
+        'written': _datetime.datetime.now().isoformat(timespec='seconds'),
+        'rows': int(n_rows),
+        'files': sorted(files),
+        'metrics': {'preset': preset, 'selection': normalize_selection(selection)},
+        'analysis_settings': run_settings,
+        'columns': list(columns),
+    }

@@ -33,6 +33,7 @@ CV Analyzer turns that into a repeatable workflow, the first stage of a pipeline
 - **OER background subtraction**: a corrected curve and corrected metrics, with a validity flag per cycle.
 - **Onset potentials and derivatives**: first and second derivatives with live smoothing (moving average or Savitzky–Golay).
 - **Currents at fixed potentials**: forward, backward and forward-minus-backward currents at set potentials.
+- **Metrics panel and presets**: **Metrics…** in the analysis tab chooses which parameter families and variants are computed (peaks, charge, onset, fixed potentials, junction), on the raw and/or corrected curve, and with which values: the onset percentiles and k values, the list of potentials, the junction range. The choice can be saved as a named preset. *Default* reproduces the full set used so far, and *Quick* exports only peaks, charge and three potentials.
 - **Analysis report**: statistics for every parameter (n, missing values, mean, std, variance), with missing values flagged.
 - **Batch processing**: *Find unanalyzed…* steps through every file without an export yet.
 - **Overlay window**: plots the same cycle from many files on a common Y axis, matched by name (for example by anion and measurement type). It is built for features that resist a fixed definition, such as onsets, where comparing the curves themselves tells more than a number.
@@ -87,7 +88,7 @@ The lists are saved in `~/.cv_overlay_settings.json`. The defaults (`ACT-night`,
 
 ### Output
 
-**Export Analysis CSV** writes one row per cycle with all computed metrics: raw and OER-corrected peak values, charges, onsets, and fixed-potential currents. The default export folder is `~/CV_Analyzer_exports`. Both the data folder and the export folder can be changed under **File → Set default folders…**, and the choice is remembered in `~/.cv_overlay_settings.json`.
+**Export Analysis CSV** writes one row per cycle with the metrics chosen in the Metrics panel (by default all of them: raw and OER-corrected peak values, charges, onsets, and fixed-potential currents). Next to every CSV it writes `<name>.settings.json`, which records how the file was produced: the preset and metric selection, reference electrode, pH, peak windows, smoothing, the list of columns and the program version. The default export folder is `~/CV_Analyzer_exports`. Both the data folder and the export folder can be changed under **File → Set default folders…**, and the choice is remembered in `~/.cv_overlay_settings.json`.
 
 ### Code layout and tests
 

@@ -36,6 +36,9 @@ import time
 # the shared numerics. Kept in their own module, without Tk, so the export can
 # be checked headless (tests/compare_exports.py).
 import metric_families as mf
+
+# Written into the settings record (<name>.settings.json) of every export.
+ANALYZER_VERSION = '9.0'
 from metric_families import (
     integrate_Q, safe_gradient, TARGET_E, JUNCTION_RANGE, _ekey,
     split_forward_backward, compute_fixedE_metrics,
@@ -3302,6 +3305,213 @@ PARAM_HELP = [
 ]
 
 
+class MetricsDialog(tk.Toplevel):
+    """Choose which metric families and variants are computed and exported,
+    with their settings, and keep the choice as a named preset.
+
+    The form is built from metric_families.METRIC_FAMILIES, so a new family
+    appears here without changes to this class. Nothing changes in the
+    program until Apply.
+    """
+
+    GREY = '#666666'
+
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self.title("Metrics")
+        self.geometry("720x640")
+        self.transient(app.root)
+        self.preset_name = app.metric_preset
+        self.vars = {}      # (family, 'on') / (family, 'curve', c) / (family, variant, 'on') -> BooleanVar
+        self.params = {}    # (family, variant, name) -> StringVar
+        self.rows = {}      # family -> [widgets disabled while the family is off]
+
+        top = tk.Frame(self); top.pack(fill='x', padx=10, pady=(10, 4))
+        tk.Label(top, text="Preset:").pack(side='left')
+        self.preset_var = tk.StringVar(value=self.preset_name)
+        self.preset_box = ttk.Combobox(top, textvariable=self.preset_var, state='readonly', width=22,
+                                       values=app.metric_preset_names())
+        self.preset_box.pack(side='left', padx=(4, 8))
+        self.preset_box.bind('<<ComboboxSelected>>', self._on_preset)
+        tk.Button(top, text="Save as preset…", command=self._save_preset).pack(side='left')
+        self.btn_delete = tk.Button(top, text="Delete preset", command=self._delete_preset)
+        self.btn_delete.pack(side='left', padx=(4, 0))
+
+        tk.Label(self, text="Tick what to compute. Values are lists separated by commas. "
+                            "The peak windows, pH and smoothing stay in the main window.",
+                 fg=self.GREY, anchor='w', justify='left', wraplength=680).pack(fill='x', padx=10)
+
+        body = tk.Frame(self, relief='groove', borderwidth=1)
+        body.pack(fill='both', expand=True, padx=10, pady=6)
+        inner = make_scrollable(body)
+        for fam in mf.METRIC_FAMILIES:
+            self._build_family(inner, fam)
+
+        bottom = tk.Frame(self); bottom.pack(fill='x', padx=10, pady=(0, 10))
+        self.status = tk.Label(bottom, text="", anchor='w')
+        self.status.pack(side='left', fill='x', expand=True)
+        tk.Button(bottom, text="Cancel", width=9, command=self.destroy).pack(side='right')
+        self.btn_apply = tk.Button(bottom, text="Apply", width=9, command=self._apply)
+        self.btn_apply.pack(side='right', padx=(0, 6))
+
+        self._fill(app.metric_selection)
+        self.grab_set()
+
+    # ---- building ----
+    def _build_family(self, parent, fam):
+        box = tk.Frame(parent); box.pack(fill='x', padx=8, pady=(8, 2))
+        head = tk.Frame(box); head.pack(fill='x')
+        on = self.vars[(fam.key, 'on')] = tk.BooleanVar(value=True)
+        tk.Checkbutton(head, text=fam.label, variable=on, font=('TkDefaultFont', 10, 'bold'),
+                       command=self._changed).pack(side='left')
+        widgets = []
+        if len(fam.curves) > 1:
+            for c in reversed(fam.curves):
+                v = self.vars[(fam.key, 'curve', c)] = tk.BooleanVar(value=True)
+                cb = tk.Checkbutton(head, text=c, variable=v, command=self._changed)
+                cb.pack(side='right')
+                widgets.append(cb)
+            tk.Label(head, text="curves:", fg=self.GREY).pack(side='right')
+        else:
+            self.vars[(fam.key, 'curve', fam.curves[0])] = tk.BooleanVar(value=True)
+            tk.Label(head, text=f"curve: {fam.curves[0]}", fg=self.GREY).pack(side='right')
+        tk.Label(box, text=fam.description, fg=self.GREY, wraplength=640, justify='left',
+                 anchor='w').pack(fill='x', padx=(24, 0))
+
+        for var in fam.variants:
+            vrow = tk.Frame(box); vrow.pack(fill='x', padx=(24, 0), pady=(2, 0))
+            vv = self.vars[(fam.key, var.key, 'on')] = tk.BooleanVar(value=True)
+            cb = tk.Checkbutton(vrow, text=var.label, variable=vv, command=self._changed)
+            cb.pack(side='left')
+            widgets.append(cb)
+            for name, spec in var.param_spec.items():
+                prow = tk.Frame(box); prow.pack(fill='x', padx=(48, 0))
+                tk.Label(prow, text=spec.label + ":").pack(side='left')
+                sv = self.params[(fam.key, var.key, name)] = tk.StringVar()
+                ent = tk.Entry(prow, textvariable=sv, width=34 if spec.kind == 'numbers' else 12)
+                ent.pack(side='left', padx=(4, 0))
+                sv.trace_add('write', lambda *_: self._changed())
+                widgets.append(ent)
+                if spec.help:
+                    tk.Label(box, text=spec.help, fg=self.GREY, wraplength=600, justify='left',
+                             anchor='w').pack(fill='x', padx=(48, 0))
+        self.rows[fam.key] = widgets
+
+    # ---- form <-> selection ----
+    def _fill(self, sel):
+        self._filling = True
+        sel = mf.normalize_selection(sel)
+        for fam in mf.METRIC_FAMILIES:
+            s = sel['families'][fam.key]
+            self.vars[(fam.key, 'on')].set(s['on'])
+            for c in fam.curves:
+                self.vars[(fam.key, 'curve', c)].set(c in s['curves'])
+            for var in fam.variants:
+                sv = s['variants'][var.key]
+                self.vars[(fam.key, var.key, 'on')].set(sv['on'])
+                for name, spec in var.param_spec.items():
+                    self.params[(fam.key, var.key, name)].set(mf.format_param(spec, sv['params'][name]))
+        self._filling = False
+        self._changed()
+
+    def _read(self):
+        """(selection, None) from the form, or (None, error text)."""
+        sel = mf.default_selection()
+        for fam in mf.METRIC_FAMILIES:
+            s = sel['families'][fam.key]
+            s['on'] = self.vars[(fam.key, 'on')].get()
+            s['curves'] = [c for c in fam.curves if self.vars[(fam.key, 'curve', c)].get()]
+            for var in fam.variants:
+                sv = s['variants'][var.key]
+                sv['on'] = self.vars[(fam.key, var.key, 'on')].get()
+                for name, spec in var.param_spec.items():
+                    text = self.params[(fam.key, var.key, name)].get()
+                    try:
+                        sv['params'][name] = mf.parse_param(spec, text)
+                    except ValueError as e:
+                        if s['on'] and sv['on']:
+                            return None, f"{fam.label} - {spec.label}: {e}"
+            if s['on'] and not s['curves']:
+                return None, f"{fam.label}: tick at least one curve, or switch the family off"
+        return sel, None
+
+    def _changed(self):
+        if getattr(self, '_filling', False):
+            return
+        for fam in mf.METRIC_FAMILIES:
+            state = 'normal' if self.vars[(fam.key, 'on')].get() else 'disabled'
+            for w in self.rows[fam.key]:
+                w.config(state=state)
+        self.btn_delete.config(state='disabled' if self.preset_name in mf.BUILTIN_PRESETS
+                               else 'normal')
+        sel, err = self._read()
+        if err:
+            self.status.config(text=err, fg='#b00020')
+            self.btn_apply.config(state='disabled')
+            return
+        n = len(mf.selection_columns(sel)) - len(mf.ID_COLUMNS)
+        ref = self.app.metric_preset_selection(self.preset_name)
+        mod = '' if ref is not None and mf.same_selection(ref, sel) else '  (modified)'
+        self.status.config(text=f"{n} columns will be exported  ·  preset {self.preset_name}{mod}",
+                           fg='#0a7d33' if n else '#b00020')
+        self.btn_apply.config(state='normal' if n else 'disabled')
+
+    # ---- presets ----
+    def _on_preset(self, _event=None):
+        name = self.preset_var.get()
+        sel = self.app.metric_preset_selection(name)
+        if sel is None:
+            return
+        self.preset_name = name
+        self._fill(sel)
+
+    def _save_preset(self):
+        sel, err = self._read()
+        if err:
+            messagebox.showerror("Metrics", err, parent=self)
+            return
+        name = simpledialog.askstring("Save preset", "Name for this preset:", parent=self)
+        name = (name or '').strip()
+        if not name:
+            return
+        if name in mf.BUILTIN_PRESETS:
+            messagebox.showerror("Metrics", f"'{name}' is a built-in preset. Choose another name.",
+                                 parent=self)
+            return
+        if name in self.app.user_metric_presets() and not messagebox.askyesno(
+                "Metrics", f"Replace the preset '{name}'?", parent=self):
+            return
+        self.app.save_metric_preset(name, sel)
+        self.preset_name = name
+        self.preset_box.config(values=self.app.metric_preset_names())
+        self.preset_var.set(name)
+        self._changed()
+
+    def _delete_preset(self):
+        name = self.preset_name
+        if name in mf.BUILTIN_PRESETS:
+            return
+        if not messagebox.askyesno("Metrics", f"Delete the preset '{name}'?", parent=self):
+            return
+        self.app.delete_metric_preset(name)
+        self.preset_name = 'Default'
+        self.preset_box.config(values=self.app.metric_preset_names())
+        self.preset_var.set('Default')
+        self._changed()
+
+    def _apply(self):
+        sel, err = self._read()
+        if err:
+            messagebox.showerror("Metrics", err, parent=self)
+            return
+        had_rows = self.app.set_metric_selection(sel, preset=self.preset_name)
+        self.destroy()
+        if had_rows:
+            messagebox.showinfo("Metrics", "The metric selection changed. The previous results "
+                                           "were cleared: run the analysis again.")
+
+
 class ParamHelpWindow(tk.Toplevel):
     """What every column of the analysis table means, in English or Hebrew."""
 
@@ -3336,9 +3546,14 @@ class ParamHelpWindow(tk.Toplevel):
             cath = f"{float(a.cath_low.get()):g}-{float(a.cath_high.get()):g} V"
         except Exception:
             an, cath = "1.35-1.50 V", "1.25-1.40 V"
+        # The values of the current metric selection, so the guide matches
+        # the columns that will be exported.
+        fams = mf.normalize_selection(getattr(a, 'metric_selection', None))['families']
+        targets = fams['fixedE']['variants']['targets']['params']['targets']
+        junc = fams['junction']['variants']['range']['params']['range'] or JUNCTION_RANGE
         return dict(an=an, cath=cath,
-                    junc=f"{JUNCTION_RANGE[0]:g}-{JUNCTION_RANGE[1]:g} V",
-                    targets=", ".join(f"{e:g}" for e in TARGET_E) + " V")
+                    junc=f"{float(junc[0]):g}-{float(junc[1]):g} V",
+                    targets=", ".join(f"{float(e):g}" for e in targets) + " V")
 
     def render(self, lang):
         rtl = lang == 'he'
@@ -5412,10 +5627,21 @@ class CVApp:
         self.btn_run_analysis.pack(side='left')
         self.btn_export = tk.Button(ctrl, text="Export Analysis CSV", command=self.export_analysis_csv)
         self.btn_export.pack(side='left', padx=(6,0))
-        # "i": what every column of the table means
-        self.btn_param_info = tk.Button(ctrl, text=" i ", font=('Georgia', 10, 'bold italic'),
+        # Second row: Metrics… (which families / variants are computed and
+        # exported), "i" (what every column means) and the current preset.
+        # Own row because the analysis pane is often narrow, and a button
+        # that does not fit on the row above is silently not drawn.
+        self._load_metric_selection()
+        mrow = tk.Frame(tab); mrow.pack(fill='x', padx=8, pady=(0, 6))
+        self.btn_metrics = tk.Button(mrow, text="Metrics…", command=self.open_metrics_panel)
+        self.btn_metrics.pack(side='left')
+        self.btn_param_info = tk.Button(mrow, text=" i ", font=('Georgia', 10, 'bold italic'),
                                         fg='#0a4d8c', command=self.show_param_help)
-        self.btn_param_info.pack(side='left', padx=(10,0))
+        self.btn_param_info.pack(side='left', padx=(6,0))
+        self.metrics_label = tk.Label(mrow, text="", fg='#555555', anchor='w', justify='left')
+        self.metrics_label.pack(side='left', padx=(6,0), fill='x', expand=True)
+        self.metrics_label.bind('<Configure>', lambda e: self.metrics_label.config(
+            wraplength=max(80, e.width)))
 
         # Table on top, statistics report below (drag the sash to resize).
         split = tk.PanedWindow(tab, orient='vertical', sashrelief='raised', sashwidth=6)
@@ -5424,18 +5650,10 @@ class CVApp:
         table_frame = tk.Frame(split)
         split.add(table_frame, minsize=140)
 
-        # Columns come from the metric-family registry (metric_families.py),
-        # the same list the analysis loop fills and the export writes.
-        cols = tuple(mf.all_columns())
-
-
-        self.analysis_tree = ttk.Treeview(table_frame, columns=cols, show='headings', height=8)
-        for c in cols:
-            self.analysis_tree.heading(c, text=c)
-            self.analysis_tree.column(c, width=120, anchor='center', stretch=False)
-
-        self.analysis_tree.column('file', width=240, anchor='w', stretch=False)
-        self.analysis_tree.column('cycle', width=60, anchor='center', stretch=False)
+        # Columns come from the metric selection (metric_families.py), the
+        # same list the analysis loop fills and the export writes.
+        self.analysis_tree = ttk.Treeview(table_frame, columns=('file',), show='headings', height=8)
+        self._apply_metric_columns()
 
         asb_y = tk.Scrollbar(table_frame, orient='vertical', command=self.analysis_tree.yview)
         asb_y.pack(side='right', fill='y')
@@ -5466,6 +5684,113 @@ class CVApp:
         rsb.config(command=self.analysis_text.yview)
         rsb_x.config(command=self.analysis_text.xview)
 
+
+    # =================== Metric selection and presets ===================
+    # The current selection is kept in the settings file ("metric_selection",
+    # "metric_preset"), user presets under "metric_presets". Built-in presets
+    # (metric_families.BUILTIN_PRESETS) are never stored, so they always
+    # follow the code.
+    def _load_metric_selection(self):
+        st = overlay_load_settings()
+        self.metric_selection = mf.normalize_selection(st.get('metric_selection'))
+        self.metric_preset = st.get('metric_preset') or 'Default'
+
+    def user_metric_presets(self):
+        p = overlay_load_settings().get('metric_presets')
+        return {k: mf.normalize_selection(v) for k, v in p.items()} if isinstance(p, dict) else {}
+
+    def metric_preset_names(self):
+        return list(mf.BUILTIN_PRESETS) + sorted(self.user_metric_presets())
+
+    def metric_preset_selection(self, name):
+        if name in mf.BUILTIN_PRESETS:
+            return mf.builtin_preset(name)
+        return self.user_metric_presets().get(name)
+
+    def save_metric_preset(self, name, sel):
+        st = overlay_load_settings()
+        presets = st.get('metric_presets') if isinstance(st.get('metric_presets'), dict) else {}
+        presets[name] = mf.normalize_selection(sel)
+        st['metric_presets'] = presets
+        overlay_save_settings(st)
+
+    def delete_metric_preset(self, name):
+        st = overlay_load_settings()
+        presets = st.get('metric_presets') or {}
+        presets.pop(name, None)
+        st['metric_presets'] = presets
+        overlay_save_settings(st)
+
+    def metric_preset_label(self):
+        """Preset name, with '(modified)' when the selection no longer matches it."""
+        ref = self.metric_preset_selection(self.metric_preset)
+        if ref is not None and mf.same_selection(ref, self.metric_selection):
+            return self.metric_preset
+        return f"{self.metric_preset} (modified)" if ref is not None else "custom"
+
+    def set_metric_selection(self, sel, preset=None, save=True):
+        """Use `sel` from the next analysis on. Rebuilds the table columns
+        and clears results computed with the old selection."""
+        self.metric_selection = mf.normalize_selection(sel)
+        if preset is not None:
+            self.metric_preset = preset
+        if save:
+            st = overlay_load_settings()
+            st['metric_selection'] = self.metric_selection
+            st['metric_preset'] = self.metric_preset
+            overlay_save_settings(st)
+        had_rows = bool(self.analysis_rows)
+        if had_rows:
+            for it in self.analysis_tree.get_children():
+                self.analysis_tree.delete(it)
+            self.analysis_rows.clear()
+            self.analysis_map.clear()
+            self.analysis_text.delete('1.0', 'end')
+            self.analysis_text.insert('end', "Metric selection changed: run the analysis again.\n")
+        self._apply_metric_columns()
+        return had_rows
+
+    def _apply_metric_columns(self):
+        cols = tuple(mf.selection_columns(self.metric_selection))
+        tv = self.analysis_tree
+        tv.configure(columns=cols, displaycolumns=cols)
+        for c in cols:
+            tv.heading(c, text=c)
+            tv.column(c, width=120, anchor='center', stretch=False)
+        tv.column('file', width=240, anchor='w', stretch=False)
+        tv.column('cycle', width=60, anchor='center', stretch=False)
+        if hasattr(self, 'metrics_label'):
+            self.metrics_label.config(
+                text=f"Metrics: {self.metric_preset_label()}  ·  {len(cols) - 2} columns")
+
+    def open_metrics_panel(self):
+        MetricsDialog(self)
+
+    def _run_settings_snapshot(self, pH, windows):
+        """The settings of an analysis run, for the record next to the export."""
+        def get(var, default=None):
+            try:
+                return var.get()
+            except Exception:
+                return default
+        try:
+            method, w = self._get_smooth_params()
+        except Exception:
+            method, w = None, None
+        return {
+            'reference_electrode': get(self.ref_var),
+            'pH': pH,
+            'potential_scale': 'V vs RHE',
+            'anodic_window_V': list(windows[0]),
+            'cathodic_window_V': list(windows[1]),
+            'onset_min_run': get(self.onset_min_run),
+            'smoothing': {'method': method, 'window': w,
+                          'savgol_poly': get(self.savgol_poly),
+                          'for_peaks': get(self.use_smoothing_for_peaks),
+                          'for_derivatives': get(self.use_smoothing_for_derivatives)},
+            'oer_correction': 'Mode A, always attempted; *_corr columns empty where not valid',
+            'units': {'E': 'V vs RHE', 'I': 'mA', 'Q': 'mA*s'},
+        }
 
     def _first_checked_cycle(self):
         for it, ch in self.checked.items():
@@ -5602,6 +5927,15 @@ class CVApp:
             e_cath_low, e_cath_high, e_an_low, e_an_high = 1.25, 1.40, 1.35, 1.50
         windows = ((e_an_low, e_an_high), (e_cath_low, e_cath_high))
         self._metric_errors = []
+        self._corr_valid_count = 0
+        families = mf.build_families(self.metric_selection)
+        # Recorded now, not at export: the export must describe this run even
+        # if pH or a window is changed in between.
+        self._last_run_record = {
+            'selection': mf.normalize_selection(self.metric_selection),
+            'preset': self.metric_preset_label(),
+            'settings': self._run_settings_snapshot(pH, windows),
+        }
     
         # clear table
         for it in self.analysis_tree.get_children():
@@ -5627,8 +5961,9 @@ class CVApp:
             ctx = self._cycle_context(p, cyc, pH, windows)
             if ctx is None:
                 continue
-            row = mf.analyze_cycle(ctx)
+            row = mf.analyze_cycle(ctx, families)
             self._metric_errors.extend(ctx.errors)
+            self._corr_valid_count += ctx.curve('corr') is not None
 
             # Keep row for later use
             self.analysis_rows.append(row)
@@ -6171,8 +6506,8 @@ class CVApp:
 
         # Every *_corr metric is blank when the Mode-A correction did not
         # validate, so this single number explains most missing values.
-        corr_ok = sum(1 for r in rows
-                      if np.isfinite(self._as_float(r.get('anodic_E_corr', np.nan))))
+        # Counted in run_analysis, so it holds whichever families are on.
+        corr_ok = getattr(self, '_corr_valid_count', 0)
         tag = 'good' if corr_ok == n_rows else 'bad'
         T.insert('end',
                  f"  OER (Mode-A) correction valid for {corr_ok}/{n_rows} cycle(s) "
@@ -6332,7 +6667,24 @@ class CVApp:
         except Exception as e:
             # e.g. the file is open in Excel, or the Drive folder is read-only
             return False, str(e)
+        self._write_settings_record(fn, cols)
         return True, ''
+
+    def _write_settings_record(self, csv_fn, cols):
+        """<name>.settings.json next to the CSV: the metric selection, the
+        analysis settings and the version that produced it. A failure here
+        never fails the export itself."""
+        run = getattr(self, '_last_run_record', None) or {
+            'selection': self.metric_selection, 'preset': self.metric_preset_label(),
+            'settings': {}}
+        files = {r.get('file', '') for r in self.analysis_rows}
+        rec = mf.settings_record(run['selection'], run['preset'], run['settings'],
+                                 cols, files, len(self.analysis_rows), ANALYZER_VERSION)
+        try:
+            with open(mf.sidecar_path(csv_fn), 'w', encoding='utf-8') as fh:
+                json.dump(rec, fh, indent=1, ensure_ascii=False, default=str)
+        except Exception:
+            pass
 
     # =================== Comparison tab ===================
     def _build_comparison_tab(self, tab):
