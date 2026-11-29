@@ -365,11 +365,14 @@ def forward_indices(E):
     highest. A cycle that starts in the middle of the range (e.g. at 1.25 V:
     up to 1.6, down to 1.0, back up to 1.25) has its rising branch in two
     pieces, the end and the start of the cycle; both are included."""
+    E = np.asarray(E, dtype=float)
     n = len(E)
-    k, j = int(np.nanargmax(E)), int(np.nanargmin(E))
-    if j <= k:
-        return np.arange(j, k + 1)
-    return np.concatenate([np.arange(j, n), np.arange(0, k + 1)])
+    k = int(np.nanargmax(E))
+    # walk back in time from the maximum (cyclically) to the nearest minimum;
+    # a cycle that starts and ends at its minimum then uses the start
+    back = (k - np.arange(n)) % n
+    pos = int(np.nanargmin(E[back]))
+    return back[:pos + 1][::-1]
 
 
 def forward_window(E, I, lo, hi):
@@ -481,6 +484,91 @@ def onset_derivative_max(E, I, lo, hi, smooth=None):
     return e1, e2
 
 
+# ---- Branches, capacitive current, peak charge (step 3) ----
+
+def backward_indices(E):
+    """Time indices of the falling branch: from the highest potential to the
+    next lowest one, wrapping around the end of the cycle if needed."""
+    E = np.asarray(E, dtype=float)
+    n = len(E)
+    k = int(np.nanargmax(E))
+    # walk forward in time from the maximum (cyclically) to the nearest minimum
+    ahead = (k + np.arange(n)) % n
+    pos = int(np.nanargmin(E[ahead]))
+    return ahead[:pos + 1]
+
+
+def branch_segments(E, branch, lo, hi):
+    """Index arrays, in time order, of the points of one branch ('fwd' or
+    'bwd') with lo <= E <= hi. Usually one segment; two when the window is
+    split by the start of the cycle."""
+    E = np.asarray(E, dtype=float)
+    if E.size == 0 or not np.any(np.isfinite(E)):
+        return []
+    idx = forward_indices(E) if branch == 'fwd' else backward_indices(E)
+    idx = idx[(E[idx] >= lo) & (E[idx] <= hi)]
+    if idx.size == 0:
+        return []
+    cuts = np.where(np.diff(idx) != 1)[0] + 1
+    return [s for s in np.split(idx, cuts) if s.size]
+
+
+def mean_current(E, I, branch, lo, hi, min_points=3):
+    """Mean current of one branch inside [lo, hi], NaN if too few points."""
+    segs = branch_segments(E, branch, lo, hi)
+    idx = np.concatenate(segs) if segs else np.array([], dtype=int)
+    vals = np.asarray(I, dtype=float)[idx]
+    vals = vals[np.isfinite(vals)]
+    return float(np.mean(vals)) if vals.size >= min_points else np.nan
+
+
+def scan_rate(E, t):
+    """Median |dE/dt| in V/s (the same estimate the program shows per cycle)."""
+    E = np.asarray(E, dtype=float)
+    t = np.asarray(t, dtype=float)
+    if E.size < 3:
+        return np.nan
+    dE, dt = np.diff(E), np.diff(t)
+    m = dt > 0
+    return float(np.nanmedian(np.abs(dE[m] / dt[m]))) if np.any(m) else np.nan
+
+
+def branch_charge(E, I, t, branch, lo, hi, baseline='none', base_value=np.nan, min_points=3):
+    """Charge (mA*s) of one branch inside [lo, hi], integrated over time,
+    after subtracting a baseline:
+      'none'     - nothing,
+      'const'    - the constant current base_value (the capacitive current),
+      'linear'   - the straight line between the current at the two window
+                   ends of this branch.
+    NaN when the window has too few points or the baseline is missing."""
+    E = np.asarray(E, dtype=float)
+    I = np.asarray(I, dtype=float)
+    t = np.asarray(t, dtype=float)
+    segs = branch_segments(E, branch, lo, hi)
+    if sum(s.size for s in segs) < min_points:
+        return np.nan
+    if baseline == 'const':
+        if not np.isfinite(base_value):
+            return np.nan
+        base = lambda e: np.full_like(e, base_value)
+    elif baseline == 'linear':
+        idx = np.concatenate(segs)
+        i_lo, i_hi = idx[np.argmin(E[idx])], idx[np.argmax(E[idx])]
+        e0, e1 = E[i_lo], E[i_hi]
+        if not e1 > e0:
+            return np.nan
+        y0, y1 = I[i_lo], I[i_hi]
+        base = lambda e: y0 + (y1 - y0) * (e - e0) / (e1 - e0)
+    else:
+        base = lambda e: np.zeros_like(e)
+    q = 0.0
+    for s in segs:
+        if s.size >= 2:
+            y = I[s] - base(E[s])
+            q += float(np.sum(0.5 * (y[1:] + y[:-1]) * np.diff(t[s])))
+    return q
+
+
 # ===================== Cycle context =====================
 
 @dataclass
@@ -508,11 +596,31 @@ class CycleContext:
     onset_min_run: int = 4
     # smooth(y) for derivatives (the program's smoothing settings); None = off
     smooth_derivatives: Optional[Callable] = None
+    # capacitive (non-faradaic) window: the capacitive family's setting,
+    # shared with peak integration, which subtracts the current there
+    cap_window: Tuple[float, float] = (1.00, 1.10)
     cache: dict = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
 
     def curve(self, name):
         return self.curves.get(name)
+
+    def scan_rate(self):
+        """V/s, from the raw curve."""
+        if 'scan_rate' not in self.cache:
+            c = self.curve('raw')
+            self.cache['scan_rate'] = scan_rate(c.E, c.t) if c is not None else np.nan
+        return self.cache['scan_rate']
+
+    def capacitive(self, curve, window=None):
+        """(mean forward, mean backward current) in the capacitive window."""
+        window = tuple(window) if window else tuple(self.cap_window)
+        key = ('capacitive', curve, window)
+        if key not in self.cache:
+            c = self.curve(curve)
+            self.cache[key] = (mean_current(c.E, c.I, 'fwd', *window),
+                               mean_current(c.E, c.I, 'bwd', *window))
+        return self.cache[key]
 
     def peaks(self, curve):
         """(anodic E, anodic I, cathodic E, cathodic I), computed once per curve."""
@@ -561,6 +669,7 @@ class MetricFamily:
     variants: List[Variant]
     compute: Callable        # compute(ctx, variant, curve) -> {column: value}
     columns: Callable        # columns(variant, curve) -> [column names]
+    default_on: bool = True  # new families are off in the Default preset
 
 
 # ---- Peaks ----
@@ -827,10 +936,103 @@ JUNCTION = MetricFamily(
     columns=lambda v, curve: [f"{curve}_{k}" for k in _JUNCTION_KEYS])
 
 
+# ---- Capacitive (double layer) ----
+
+CAP_WINDOW = [1.00, 1.10]   # below the redox peaks (decision 2026-11-23)
+
+
+def _cap_compute(ctx, v, curve):
+    win = v.params.get('window') or ctx.cap_window
+    i_f, i_b = ctx.capacitive(curve, win)
+    half = (i_f - i_b) / 2.0 if np.isfinite(i_f) and np.isfinite(i_b) else np.nan
+    sr = ctx.scan_rate()
+    cdl = half / sr if np.isfinite(half) and np.isfinite(sr) and sr > 0 else np.nan
+    return {f'cap_Ifwd_{curve}': i_f, f'cap_Ibwd_{curve}': i_b,
+            f'cap_Ihalf_{curve}': half, f'cap_Cdl_mF_{curve}': cdl}
+
+
+CAPACITIVE = MetricFamily(
+    key='capacitive', label='Capacitive current',
+    description='Mean current in a non-faradaic window below the redox peaks, on the forward '
+                'and on the backward sweep, and half their difference (the double-layer '
+                'charging current). Cdl = half difference / scan rate. The forward and backward '
+                'values are the baselines that peak integration subtracts.',
+    curves=('raw',),
+    variants=[Variant('mean', 'Mean current in the window', params={'window': list(CAP_WINDOW)},
+                      param_spec={'window': ParamSpec(
+                          'Capacitive window (V vs RHE)', 'range',
+                          help='Low, high. One window for both sweeps. Peak integration uses '
+                               'the same window unless it is given its own.')})],
+    compute=_cap_compute,
+    columns=lambda v, curve: [f'cap_Ifwd_{curve}', f'cap_Ibwd_{curve}',
+                              f'cap_Ihalf_{curve}', f'cap_Cdl_mF_{curve}'],
+    default_on=False)
+
+
+# ---- Peak integration ----
+
+_INTEG_BASELINE = {'cap': 'const', 'lin': 'linear', 'none': 'none'}
+
+
+def _integ_columns(v, curve):
+    return [f'Qa_{v.key}_{curve}', f'Qc_{v.key}_{curve}', f'QcQa_{v.key}_{curve}']
+
+
+def _integ_compute(ctx, v, curve):
+    c = ctx.curve(curve)
+    a_lo, a_hi = v.params.get('an_window') or ctx.an_window
+    c_lo, c_hi = v.params.get('cath_window') or ctx.cath_window
+    kind = _INTEG_BASELINE[v.key]
+    if kind == 'const':
+        i_f, i_b = ctx.capacitive(curve, v.params.get('cap_window'))
+    else:
+        i_f = i_b = np.nan
+    qa = branch_charge(c.E, c.I, c.t, 'fwd', a_lo, a_hi, kind, i_f)
+    qc = branch_charge(c.E, c.I, c.t, 'bwd', c_lo, c_hi, kind, i_b)
+    ratio = abs(qc) / qa if np.isfinite(qa) and np.isfinite(qc) and qa > 0 else np.nan
+    return dict(zip(_integ_columns(v, curve), (qa, qc, ratio)))
+
+
+def _integ_spec(extra=None):
+    spec = {
+        'an_window': ParamSpec('Anodic window (V vs RHE)', 'range_auto',
+                               help='Forward sweep. Empty = the anodic peak window.'),
+        'cath_window': ParamSpec('Cathodic window (V vs RHE)', 'range_auto',
+                                 help='Backward sweep. Empty = the cathodic peak window.'),
+    }
+    spec.update(extra or {})
+    return spec
+
+
+INTEGRATION = MetricFamily(
+    key='integration', label='Peak integration',
+    description='Charge under the anodic peak (forward sweep, Qa) and the cathodic peak '
+                '(backward sweep, Qc), in mA*s, after subtracting a baseline, and '
+                'QcQa = |Qc| / Qa: how much of the oxidation charge comes back on reduction.',
+    curves=('raw', 'corr'),
+    variants=[
+        Variant('cap', 'Capacitive baseline (main method)',
+                params={'an_window': None, 'cath_window': None, 'cap_window': None},
+                param_spec=_integ_spec({'cap_window': ParamSpec(
+                    'Capacitive window (V vs RHE)', 'range_auto',
+                    help='Subtracts the mean forward current of this window from the anodic '
+                         'peak and the mean backward current from the cathodic peak. '
+                         'Empty = the window set under Capacitive current.')})),
+        Variant('lin', 'Linear baseline (check)', default_on=False,
+                params={'an_window': None, 'cath_window': None},
+                param_spec=_integ_spec()),
+        Variant('none', 'No baseline (check)', default_on=False,
+                params={'an_window': None, 'cath_window': None},
+                param_spec=_integ_spec()),
+    ],
+    compute=_integ_compute, columns=_integ_columns,
+    default_on=False)
+
+
 # ===================== Registry and loop =====================
 
 # Display and export order.
-METRIC_FAMILIES = [PEAKS, CHARGE, ONSET, FIXED_E, JUNCTION]
+METRIC_FAMILIES = [PEAKS, CHARGE, ONSET, FIXED_E, JUNCTION, CAPACITIVE, INTEGRATION]
 
 ID_COLUMNS = ['file', 'cycle']
 
@@ -900,7 +1102,7 @@ def default_selection(families=None):
     families = METRIC_FAMILIES if families is None else families
     return {'families': {
         fam.key: {
-            'on': True,
+            'on': bool(fam.default_on),
             'curves': list(fam.curves),
             'variants': {v.key: {'on': bool(v.default_on), 'params': _copy.deepcopy(v.params)}
                          for v in fam.variants},
@@ -951,7 +1153,7 @@ def build_families(sel, families=None):
                     for v in fam.variants if s['variants'][v.key]['on']]
         if curves and variants:
             out.append(MetricFamily(fam.key, fam.label, fam.description, curves,
-                                    variants, fam.compute, fam.columns))
+                                    variants, fam.compute, fam.columns, fam.default_on))
     return out
 
 
@@ -1067,3 +1269,9 @@ def settings_record(selection, preset, run_settings, columns, files, n_rows, ver
         'analysis_settings': run_settings,
         'columns': list(columns),
     }
+
+
+def shared_settings(sel):
+    """Settings of one family that other families use, for CycleContext."""
+    fams = normalize_selection(sel)['families']
+    return {'cap_window': tuple(fams['capacitive']['variants']['mean']['params']['window'])}

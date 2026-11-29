@@ -281,6 +281,105 @@ def test_new_onset_types_are_off_in_default():
     assert list(row) == cols
 
 
+# ---- capacitive current and peak integration ----
+
+V_SCAN, I_CAP, S_PK = 0.01, 0.01, 0.015       # V/s, mA, V
+A_AN, A_CA = 0.5, 0.4                         # mA
+Q_AN = A_AN * S_PK * np.sqrt(np.pi) / V_SCAN  # analytic peak charges, mA*s
+Q_CA = -A_CA * S_PK * np.sqrt(np.pi) / V_SCAN
+
+
+def gaussian_cycle(start=None, n=6001):
+    """1.0 -> 1.6 -> 1.0 V at V_SCAN. Forward: +I_CAP + Gaussian anodic peak
+    at 1.42 V; backward: -I_CAP - Gaussian cathodic peak at 1.33 V. t follows
+    the sweep, so the charges are known analytically. start: roll the cycle
+    so that it begins there on the forward sweep."""
+    half = n // 2
+    E = np.concatenate([np.linspace(1.0, 1.6, half), np.linspace(1.6, 1.0, n - half)])
+    fwd = np.arange(n) < half
+    I = np.where(fwd, I_CAP + A_AN * np.exp(-((E - 1.42) / S_PK) ** 2),
+                 -I_CAP - A_CA * np.exp(-((E - 1.33) / S_PK) ** 2))
+    if start is not None:
+        s = int(np.argmin(np.abs(E[:half] - start)))
+        E, I = np.roll(E, -s), np.roll(I, -s)
+    t = np.concatenate([[0.0], np.cumsum(np.abs(np.diff(E)) / V_SCAN)])
+    return mf.Curve(E=E, I=I, t=t)
+
+
+def _with(sel_changes):
+    sel = mf.default_selection()
+    for fam in ('capacitive', 'integration'):
+        sel['families'][fam]['on'] = True
+    for v in ('lin', 'none'):
+        sel['families']['integration']['variants'][v]['on'] = True
+    sel_changes(sel)
+    return sel
+
+
+def _row(curve, sel=None):
+    sel = sel or _with(lambda s: None)
+    ctx = mf.CycleContext(file='g.mpt', cycle=1, curves={'raw': curve, 'corr': curve},
+                          **mf.shared_settings(sel))
+    return mf.analyze_cycle(ctx, mf.build_families(sel))
+
+
+def test_new_families_off_in_default():
+    assert mf.selection_columns(mf.builtin_preset('Default')) == LEGACY_COLUMNS
+    cols = mf.selection_columns(_with(lambda s: None))
+    assert cols[:len(LEGACY_COLUMNS)] == LEGACY_COLUMNS
+    assert cols[len(LEGACY_COLUMNS):] == [
+        'cap_Ifwd_raw', 'cap_Ibwd_raw', 'cap_Ihalf_raw', 'cap_Cdl_mF_raw',
+        'Qa_cap_raw', 'Qc_cap_raw', 'QcQa_cap_raw', 'Qa_cap_corr', 'Qc_cap_corr', 'QcQa_cap_corr',
+        'Qa_lin_raw', 'Qc_lin_raw', 'QcQa_lin_raw', 'Qa_lin_corr', 'Qc_lin_corr', 'QcQa_lin_corr',
+        'Qa_none_raw', 'Qc_none_raw', 'QcQa_none_raw',
+        'Qa_none_corr', 'Qc_none_corr', 'QcQa_none_corr']
+
+
+def test_capacitive_current():
+    r = _row(gaussian_cycle())
+    assert abs(r['cap_Ifwd_raw'] - I_CAP) < 1e-9
+    assert abs(r['cap_Ibwd_raw'] + I_CAP) < 1e-9
+    assert abs(r['cap_Ihalf_raw'] - I_CAP) < 1e-9
+    assert abs(r['cap_Cdl_mF_raw'] - I_CAP / V_SCAN) < 1e-6     # 1 mF
+
+
+def test_peak_charge_with_capacitive_baseline():
+    r = _row(gaussian_cycle())
+    assert abs(r['Qa_cap_raw'] - Q_AN) < 1e-4 * abs(Q_AN)
+    assert abs(r['Qc_cap_raw'] - Q_CA) < 1e-4 * abs(Q_CA)
+    assert abs(r['QcQa_cap_raw'] - A_CA / A_AN) < 1e-4
+    # linear baseline: the window ends sit on the flat capacitive current
+    assert abs(r['Qa_lin_raw'] - Q_AN) < 1e-3 * abs(Q_AN)
+    # no baseline: plus the capacitive current over the 0.15 V window
+    assert abs(r['Qa_none_raw'] - (Q_AN + I_CAP * 0.15 / V_SCAN)) < 1e-3
+
+
+def test_integration_cycle_starting_mid_range():
+    a, b = _row(gaussian_cycle()), _row(gaussian_cycle(start=1.25))
+    for c in ('cap_Ifwd_raw', 'cap_Ibwd_raw', 'Qa_cap_raw', 'Qc_cap_raw', 'Qa_lin_raw'):
+        assert abs(a[c] - b[c]) < 1e-6 * max(1, abs(a[c])), c
+
+
+def test_integration_windows_and_shared_cap_window():
+    # a capacitive window that cuts into the cathodic peak raises the
+    # backward baseline: the setting must reach the integration
+    moved = _with(lambda s: s['families']['capacitive']['variants']['mean']['params']
+                  .update(window=[1.30, 1.36]))
+    r0, r1 = _row(gaussian_cycle()), _row(gaussian_cycle(), moved)
+    assert r1['cap_Ibwd_raw'] < r0['cap_Ibwd_raw'] - 0.01
+    assert abs(r1['Qc_cap_raw'] - r0['Qc_cap_raw']) > 0.1
+    # the integration's own window overrides the shared one
+    own = _with(lambda s: (s['families']['capacitive']['variants']['mean']['params']
+                           .update(window=[1.30, 1.36]),
+                           s['families']['integration']['variants']['cap']['params']
+                           .update(cap_window=[1.0, 1.1])))
+    assert abs(_row(gaussian_cycle(), own)['Qc_cap_raw'] - r0['Qc_cap_raw']) < 1e-9
+    # a window that misses the peak gives (almost) no charge
+    off = _with(lambda s: s['families']['integration']['variants']['cap']['params']
+                .update(an_window=[1.55, 1.60]))
+    assert abs(_row(gaussian_cycle(), off)['Qa_cap_raw']) < 1e-6
+
+
 if __name__ == '__main__':
     tests = [f for n, f in sorted(globals().items()) if n.startswith('test_')]
     for f in tests:
