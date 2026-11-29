@@ -5627,16 +5627,21 @@ class CVApp:
         self.btn_run_analysis.pack(side='left')
         self.btn_export = tk.Button(ctrl, text="Export Analysis CSV", command=self.export_analysis_csv)
         self.btn_export.pack(side='left', padx=(6,0))
-        # "i": what every column of the table means
-        self.btn_param_info = tk.Button(ctrl, text=" i ", font=('Georgia', 10, 'bold italic'),
-                                        fg='#0a4d8c', command=self.show_param_help)
-        self.btn_param_info.pack(side='left', padx=(10,0))
-        # Which metric families / variants are computed and exported.
+        # Second row: Metrics… (which families / variants are computed and
+        # exported), "i" (what every column means) and the current preset.
+        # Own row because the analysis pane is often narrow, and a button
+        # that does not fit on the row above is silently not drawn.
         self._load_metric_selection()
-        self.btn_metrics = tk.Button(ctrl, text="Metrics…", command=self.open_metrics_panel)
-        self.btn_metrics.pack(side='left', padx=(10,0))
-        self.metrics_label = tk.Label(ctrl, text="", fg='#555555')
-        self.metrics_label.pack(side='left', padx=(6,0))
+        mrow = tk.Frame(tab); mrow.pack(fill='x', padx=8, pady=(0, 6))
+        self.btn_metrics = tk.Button(mrow, text="Metrics…", command=self.open_metrics_panel)
+        self.btn_metrics.pack(side='left')
+        self.btn_param_info = tk.Button(mrow, text=" i ", font=('Georgia', 10, 'bold italic'),
+                                        fg='#0a4d8c', command=self.show_param_help)
+        self.btn_param_info.pack(side='left', padx=(6,0))
+        self.metrics_label = tk.Label(mrow, text="", fg='#555555', anchor='w', justify='left')
+        self.metrics_label.pack(side='left', padx=(6,0), fill='x', expand=True)
+        self.metrics_label.bind('<Configure>', lambda e: self.metrics_label.config(
+            wraplength=max(80, e.width)))
 
         # Table on top, statistics report below (drag the sash to resize).
         split = tk.PanedWindow(tab, orient='vertical', sashrelief='raised', sashwidth=6)
