@@ -36,9 +36,10 @@ import time
 # the shared numerics. Kept in their own module, without Tk, so the export can
 # be checked headless (tests/compare_exports.py).
 import metric_families as mf
+import cv_core
 
 # Written into the settings record (<name>.settings.json) of every export.
-ANALYZER_VERSION = '9.0'
+ANALYZER_VERSION = cv_core.VERSION
 from metric_families import (
     integrate_Q, safe_gradient, TARGET_E, JUNCTION_RANGE, _ekey,
     split_forward_backward, compute_fixedE_metrics,
@@ -261,350 +262,12 @@ DEFAULT_FOLDER = ''
 # Folder the "Export Analysis CSV" dialog writes to by default
 EXPORT_FOLDER = os.path.join(os.path.expanduser('~'), 'CV_Analyzer_exports')
 
-# =================== Robust EC-Lab ASCII reader (CV + OCV) ===================
-# Data files the library lists: EC-Lab ASCII exports (.mpt), and the CSV / TXT
-# files MPR Converter writes from binary .mpr files. Converter output keeps the
-# original EC-Lab column names (Ewe/V, <I>/mA, cycle number, time/s), so the
-# same reader handles both.
-DATA_EXTS = ('.mpt', '.txt', '.csv')
-DATA_FILETYPES = [("CV data (.mpt, MPR Converter .csv/.txt)", "*.mpt *.csv *.txt"),
-                  ("EC-Lab ASCII", "*.mpt"),
-                  ("MPR Converter output", "*.csv *.txt")]
-
-
-def _header_delimiter(line):
-    """Column separator of a header line: tab (EC-Lab, converter .txt),
-    ';' or ',' (converter .csv)."""
-    if '\t' in line:
-        return '\t'
-    if ';' in line:
-        return ';'
-    if ',' in line:
-        return ','
-    return '\t'
-
-
-def is_cv_data_file(path):
-    """True for a .mpt, or for a .csv / .txt whose header has a potential and
-    a current column (MPR Converter output). Other CSV / TXT files in the
-    folder, including this program's own analysis exports, are left out.
-    Reads only the first lines, so listing a folder stays fast."""
-    ext = os.path.splitext(path)[1].lower()
-    if ext == '.mpt':
-        return True
-    if ext not in DATA_EXTS:
-        return False
-    try:
-        with open(path, 'r', encoding='latin1') as f:
-            for _ in range(5):
-                s = f.readline()
-                if not s:
-                    break
-                if 'Ewe' in s and ('<I>' in s or 'I/mA' in s or 'I/A' in s):
-                    return True
-    except OSError:
-        pass
-    return False
-
-
-def read_mpt(path):
-    """
-    Returns:
-        header, data, E (np.ndarray), I (np.ndarray), t (np.ndarray), cyc (np.ndarray), meta(dict)
-        meta['ocv'] == True if file detected as OCV (no current column)
-    """
-    with open(path, 'r', encoding='latin1') as f:
-        lines = f.readlines()
-
-    header_index = None
-    mode_hint = None  # "CV" or "OCV"
-    for i, line in enumerate(lines):
-        s = line.strip()
-        if ('Ewe/V' in s or 'Ewe' in s) and ('<I>' in s or 'I/mA' in s or '</mA>' in s or '<I>/A' in s):
-            header_index = i
-            mode_hint = 'CV'
-            break
-        if s.lower().startswith('record') and '<ewe>' in s.lower():
-            for j in range(i + 1, min(i + 8, len(lines))):
-                if ('time' in lines[j].lower()) and ('ewe' in lines[j].lower()):
-                    header_index = j
-                    mode_hint = 'OCV'
-                    break
-        if header_index is not None:
-            break
-
-    if header_index is None:
-        for i, line in enumerate(lines):
-            s = line.lower()
-            if ('time' in s) and ('ewe' in s):
-                header_index = i
-                mode_hint = 'OCV'
-                break
-
-    if header_index is None:
-        raise ValueError("Could not find data header (time/Ewe).")
-
-    delim = _header_delimiter(lines[header_index])
-    if delim == '\t':
-        # EC-Lab .mpt / MPR Converter .txt. A comma here can only be a
-        # decimal comma (European locale exports).
-        raw_header = lines[header_index].strip().replace(',', '.')
-        header = [h.strip() for h in raw_header.split('\t') if h.strip() != '']
-    else:
-        # MPR Converter .csv (',') or a ';'-separated export. Cells keep
-        # their position, so an empty cell becomes NaN instead of shifting
-        # the columns after it.
-        header = [h.strip().strip('"') for h in lines[header_index].strip().split(delim)]
-
-    rows = []
-    for line in lines[header_index + 1:]:
-        if delim == '\t':
-            parts = [p for p in line.strip().split('\t') if p != '']
-        else:
-            parts = [p.strip().strip('"') for p in line.strip().split(delim)]
-            if parts == ['']:
-                parts = []
-        if len(parts) < 1:
-            continue
-        try:
-            if delim == ',':
-                row = [float(x) if x != '' else np.nan for x in parts]
-            else:
-                row = [float(x.replace(',', '.')) if x != '' else np.nan for x in parts]
-            rows.append(row)
-        except Exception:
-            if line.strip().lower().startswith('mode'):
-                break
-            continue
-
-    if not rows:
-        data = np.zeros((0, len(header)), dtype=float)
-    else:
-        max_cols = max(len(r) for r in rows)
-        if max_cols < len(header):
-            header = header[:max_cols]
-        padded = [r + [np.nan] * (len(header) - len(r)) if len(r) < len(header) else r[:len(header)] for r in rows]
-        data = np.array(padded, dtype=float)
-
-    def find(*names):
-        for name in names:
-            for i, h in enumerate(header):
-                if name.lower() in h.lower():
-                    return i
-        return None
-
-    idx_E = find('Ewe/V', 'Ewe')
-    idx_I = find('<I>/mA', '<I>/A', 'I/mA', '<I>')
-    idx_t = find('time/s', 'time')
-    idx_cyc = find('cycle number', 'cycle', 'Cycle', 'Ns')
-
-    if idx_E is None:
-        raise ValueError("Could not find Ewe column in data.")
-
-    E = data[:, idx_E] if data.shape[0] else np.array([], dtype=float)
-    if idx_I is None:
-        I = np.zeros_like(E)
-    else:
-        I = data[:, idx_I]
-
-    if idx_t is None:
-        t = np.arange(len(E), dtype=float)
-    else:
-        t = data[:, idx_t]
-
-    if idx_cyc is None or len(data) == 0:
-        cyc = np.zeros(len(E), dtype=int)
-    else:
-        cyc = data[:, idx_cyc].astype(int, copy=False)
-
-    meta = {'ocv': idx_I is None, 'mode_hint': mode_hint, 'header_line': header_index}
-    return header, data, E, I, t, cyc, meta
-
-# =================== Reference conversion ===================
-def convert_reference(E, ref_type, pH):
-    if ref_type == 'RHE':
-        return E
-    REF = {
-        'Ag/AgCl 3M KCl': 0.205,
-        'Ag/AgCl sat. KCl': 0.197,
-        'Hg/HgO 1M KOH': 0.098,
-        'Hg/HgO 0.1M KOH': 0.165,
-        'SCE': 0.241
-    }
-    return E + REF.get(ref_type, 0) + 0.059 * pH
-
-# integrate_Q (Q integration, length-safe) lives in metric_families.py.
-
-# =================== OER subtraction (Mode A) ===================
-def oer_subtract_modeA(E, I):
-    debug = {'valid': False, 'fw_pos': 0, 'bw_pos': 0, 'applied': 0}
-    n = len(E)
-    if n < 3:
-        return I.copy(), np.zeros_like(I, dtype=bool), debug
-
-    idx_sw = int(np.argmax(E))
-    fw_mask = np.arange(n) <= idx_sw
-    bw_mask = ~fw_mask
-
-    Ef, If = E[fw_mask], I[fw_mask]
-    Eb, Ib = E[bw_mask], I[bw_mask]
-
-    pos_f = If > 0
-    pos_b = Ib > 0
-    debug['fw_pos'] = int(np.sum(pos_f))
-    debug['bw_pos'] = int(np.sum(pos_b))
-    if np.sum(pos_f) < 3 or np.sum(pos_b) < 3:
-        return I.copy(), np.zeros_like(I, dtype=bool), debug
-
-    Ef_pos, If_pos = Ef[pos_f], If[pos_f]
-    Eb_pos, Ib_pos = Eb[pos_b], Ib[pos_b]
-
-    of = np.argsort(Ef_pos)
-    ob = np.argsort(Eb_pos)
-    Ef_pos = Ef_pos[of]; If_pos = If_pos[of]
-    Eb_pos = Eb_pos[ob]; Ib_pos = Ib_pos[ob]
-
-    E_low = max(Ef_pos.min(), Eb_pos.min())
-    E_high = min(Ef_pos.max(), Eb_pos.max())
-    if not (E_high > E_low):
-        return I.copy(), np.zeros_like(I, dtype=bool), debug
-
-    in_fw_win = (Ef_pos >= E_low) & (Ef_pos <= E_high)
-    if np.sum(in_fw_win) < 3:
-        return I.copy(), np.zeros_like(I, dtype=bool), debug
-
-    Ib_interp = np.interp(Ef_pos[in_fw_win], Eb_pos, Ib_pos)
-
-    I_blend = I.copy()
-    overlap_mask = np.zeros_like(I, dtype=bool)
-
-    fw_idx_all = np.where(fw_mask)[0]
-    fw_pos_idx = fw_idx_all[pos_f][of]
-    apply_idx = fw_pos_idx[in_fw_win]
-
-    I_blend[apply_idx] = If_pos[in_fw_win] - Ib_interp
-    overlap_mask[apply_idx] = True
-
-    debug['valid'] = True
-    debug['applied'] = int(np.sum(overlap_mask))
-    return I_blend, overlap_mask, debug
-
-def _split_forward_backward_by_turnaround(self, E, I):
-    """
-    Split a CV trace into forward and backward segments by the turnaround point.
-    Uses the index of maximum E as the junction (typical CV).
-    Returns: (E_for, I_for, E_back, I_back, idx_turn)
-    """
-    E = np.asarray(E, dtype=float)
-    I = np.asarray(I, dtype=float)
-    if len(E) < 5:
-        return E, I, np.array([]), np.array([]), None
-
-    idx_turn = int(np.nanargmax(E))  # turnaround at max potential
-    # include the turnaround point in both (helps interpolation at the junction)
-    E_for  = E[:idx_turn+1]; I_for  = I[:idx_turn+1]
-    E_back = E[idx_turn:];  I_back = I[idx_turn:]
-    return E_for, I_for, E_back, I_back, idx_turn
-
-
-def _interp_I_at_E(self, E_seg, I_seg, E_targets):
-    """
-    Interpolate I(E) for a segment. Handles non-monotonic segments by sorting by E.
-    Returns dict: {Etarget: I_interp_or_nan}
-    """
-    E_seg = np.asarray(E_seg, dtype=float)
-    I_seg = np.asarray(I_seg, dtype=float)
-
-    out = {}
-    if len(E_seg) < 3:
-        for Et in E_targets:
-            out[Et] = np.nan
-        return out
-
-    # sort by E for safe interpolation
-    order = np.argsort(E_seg)
-    Es = E_seg[order]
-    Is = I_seg[order]
-
-    # remove duplicate E (keep last)
-    _, uniq_idx = np.unique(Es, return_index=True)
-    Es = Es[uniq_idx]
-    Is = Is[uniq_idx]
-
-    Emin, Emax = float(np.nanmin(Es)), float(np.nanmax(Es))
-    for Et in E_targets:
-        Etf = float(Et)
-        if Etf < Emin or Etf > Emax:
-            out[Etf] = np.nan
-        else:
-            out[Etf] = float(np.interp(Etf, Es, Is))
-    return out
-
-
-def _fixed_currents_summary(self, E_use, I_use):
-    """
-    Compute fixed-voltage currents for forward/back segments + junction point.
-    Returns dict with keys like:
-      for_I@1.00, back_I@1.00, for_I@1.10, back_I@1.10, ...
-      junction_E, junction_I
-    """
-    targets = [1.00, 1.10, 1.20, 1.375, 1.40, 1.50, 1.55, 1.60]
-
-    E_for, I_for, E_back, I_back, idx_turn = self._split_forward_backward_by_turnaround(E_use, I_use)
-
-    d_for  = self._interp_I_at_E(E_for,  I_for,  targets)
-    d_back = self._interp_I_at_E(E_back, I_back, targets)
-
-    out = {}
-    for Et in targets:
-        out[f"for_I@{Et:.3f}"]  = d_for.get(float(Et), np.nan)
-        out[f"back_I@{Et:.3f}"] = d_back.get(float(Et), np.nan)
-
-    # junction around turnaround (your “around 1.3–1.37” wording sounds like this)
-    if idx_turn is not None and 0 <= idx_turn < len(E_use):
-        out["junction_E"] = float(E_use[idx_turn])
-        out["junction_I"] = float(I_use[idx_turn])
-    else:
-        out["junction_E"] = np.nan
-        out["junction_I"] = np.nan
-
-    return out
-
-# =================== Cleaning helpers ===================
-def clean_xy(x, y):
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
-    m = min(len(x), len(y))
-    x0 = x[:m]
-    y0 = y[:m]
-    ok = np.isfinite(x0) & np.isfinite(y0)
-    removed = int(np.sum(~ok))
-    return x0[ok], y0[ok], ok, removed
-
-
-# =================== Scan-rate estimator ===================
-def estimate_scan_rate(E, t):
-    if len(E) < 3 or len(t) < 3:
-        return np.nan
-    dE = np.diff(E)
-    dt = np.diff(t)
-    mask = dt > 0
-    if not np.any(mask):
-        return np.nan
-    sr = np.nanmedian(np.abs(dE[mask] / dt[mask]))  # V/s
-    return sr
-
-# =================== Smoothing helpers ===================
-def moving_average(y, w):
-    y = np.asarray(y, dtype=float)
-    w = int(max(1, w))
-    if w == 1 or len(y) < w:
-        return y.copy()
-    kernel = np.ones(w, dtype=float) / float(w)
-    pad = w // 2
-    ypad = np.pad(y, (pad, pad), mode='edge')
-    ys = np.convolve(ypad, kernel, mode='valid')
-    return ys
+# File reading, reference conversion, OER correction, cleaning and smoothing
+# live in cv_core.py (no Tk), shared with the batch runner.
+from cv_core import (
+    DATA_EXTS, DATA_FILETYPES, _header_delimiter, is_cv_data_file, read_mpt,
+    convert_reference, oer_subtract_modeA, clean_xy, estimate_scan_rate, moving_average,
+)
 
 # Currents at fixed potentials, the junction, and the other per-cycle
 # metrics live in metric_families.py (imported at the top).
@@ -4584,48 +4247,18 @@ class CVApp:
 
     def _maybe_smooth(self, y, for_what='peaks'):
         """
-        for_what: 'peaks' or 'derivatives'
+        for_what: 'peaks' or 'derivatives'. The smoothing itself is
+        cv_core.smooth_series, shared with the batch runner.
         """
         y = np.asarray(y, dtype=float)
         if len(y) == 0:
             return y
-
         if for_what == 'peaks' and (not self.use_smoothing_for_peaks.get()):
             return y
         if for_what == 'derivatives' and (not self.use_smoothing_for_derivatives.get()):
             return y
-
         method, w = self._get_smooth_params()
-
-        if method == 'None':
-            return y
-
-        if method == 'Moving average':
-            return moving_average(y, w)
-
-        if method == 'Savitzky-Golay':
-            if not HAS_SAVGOL:
-                return y
-            try:
-                poly = int(float(self.savgol_poly.get()))
-            except Exception:
-                poly = 2
-            poly = max(0, poly)
-            if w <= poly:
-                w = poly + 3
-                if w % 2 == 0:
-                    w += 1
-            if w < 3:
-                w = 3
-            w = min(w, len(y) if len(y) % 2 == 1 else len(y) - 1)
-            if w < 3:
-                return y
-            try:
-                return savgol_filter(y, w, poly)
-            except Exception:
-                return y
-
-        return y
+        return cv_core.smooth_series(y, method, w, self.savgol_poly.get())
     
     def _sync_smoothing_stringvars_from_sliders(self):
         # keep the original StringVars updated (used by _get_smooth_params and existing code)
@@ -6119,56 +5752,20 @@ class CVApp:
                                     forward_only=forward_only)
 
     def _cycle_context(self, p, cyc, pH, windows):
-        """CycleContext for one cycle, or None if the cycle has too few points.
-
-        The raw curve is the cycle with non-finite points removed, in time
-        order. The OER correction is always attempted (whatever the checkbox
-        says); when it is not valid, or this is an OCV file, the corr curve is
-        None and every corr column stays empty. The corr curve keeps the same
-        E points as the raw one.
-        """
-        E_rhe, t_sel, _Y_raw, _Y_corr, _mask, _I_pk, I_sel, _dbg, is_ocv =             self.get_display_series(p, cyc, pH)
-        if E_rhe is None or len(E_rhe) == 0:
-            return None
-
-        E_rhe = np.asarray(E_rhe, dtype=float)
-        t_sel = np.asarray(t_sel, dtype=float)
-        I_raw = np.asarray(I_sel, dtype=float)
-
-        # same length for E/I/t before any masking
-        m0 = min(len(E_rhe), len(I_raw), len(t_sel))
-        if m0 < 5:
-            return None
-        E0, I0, t0 = E_rhe[:m0], I_raw[:m0], t_sel[:m0]
-
-        I_corr = None
-        if not is_ocv:
-            I_try, _m, dbg = oer_subtract_modeA(E0, I0)
-            if bool(dbg.get('valid', False)) and int(dbg.get('applied', 0)) >= 3:
-                I_corr = np.asarray(I_try, dtype=float)
-
-        E_use, I_use, m_raw, _ = clean_xy(E0, I0)
-        if E_use is None or len(E_use) < 5:
-            return None
-        raw = mf.Curve(E=E_use, I=I_use, t=t0[m_raw])
-
-        corr = None
-        if I_corr is not None:
-            E_c, I_c, m_c, _ = clean_xy(E0[m_raw], I_corr[m_raw])
-            if E_c is not None and len(E_c) >= 5:
-                corr = mf.Curve(E=E_c, I=I_c, t=raw.t[m_c])
-
+        """CycleContext for one cycle (see cv_core.cycle_context), with the
+        settings of the current run, or None if the cycle has too few points."""
         try:
-            min_run = int(self.onset_min_run.get())
-        except Exception:
-            min_run = 4
-        return mf.CycleContext(
-            file=os.path.basename(p), cycle=int(cyc),
-            curves={'raw': raw, 'corr': corr},
-            an_window=windows[0], cath_window=windows[1],
-            junction_range=JUNCTION_RANGE, onset_min_run=min_run,
-            smooth_derivatives=lambda y: self._maybe_smooth(y, for_what='derivatives'),
-            **mf.shared_settings(self.metric_selection))
+            data = self.cache[p]
+        except KeyError:
+            return None
+        sel = (data['cyc'] == cyc)
+        if not np.any(sel):
+            return None
+        settings = getattr(self, '_run_settings', None) or self._run_settings_snapshot(pH, windows)
+        return cv_core.cycle_context(
+            data['E'][sel], data['I'][sel], data['t'][sel], data.get('ocv', False),
+            os.path.basename(p), cyc, settings, self.metric_selection,
+            smoother=lambda y: self._maybe_smooth(y, for_what='derivatives'))
 
 
     def run_analysis(self, pairs=None, interactive=True):
@@ -6215,6 +5812,7 @@ class CVApp:
             'preset': self.metric_preset_label(),
             'settings': self._run_settings_snapshot(pH, windows),
         }
+        self._run_settings = self._last_run_record['settings']
     
         # clear table
         for it in self.analysis_tree.get_children():
@@ -6975,17 +6573,7 @@ class CVApp:
         """Write the current analysis_rows to `fn`. Returns (ok, error)."""
         cols = list(self.analysis_tree['columns'])
         try:
-            with open(fn, 'w', encoding='utf-8') as f:
-                f.write(','.join(cols) + '\n')
-                for r in self.analysis_rows:
-                    row = []
-                    for c in cols:
-                        v = r.get(c, '')
-                        if v is None or (isinstance(v, float) and not np.isfinite(v)):
-                            row.append('')
-                        else:
-                            row.append(str(v))
-                    f.write(','.join(row) + '\n')
+            cv_core.write_rows_csv(fn, cols, self.analysis_rows)
         except Exception as e:
             # e.g. the file is open in Excel, or the Drive folder is read-only
             return False, str(e)

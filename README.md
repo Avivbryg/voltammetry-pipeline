@@ -91,6 +91,21 @@ The lists are saved in `~/.cv_overlay_settings.json`. The defaults (`ACT-night`,
 
 **Export Analysis CSV** writes one row per cycle with the metrics chosen in the Metrics panel (by default all of them: raw and OER-corrected peak values, charges, onsets, and fixed-potential currents). Next to every CSV it writes `<name>.settings.json`, which records how the file was produced: the preset and metric selection, reference electrode, pH, peak windows, smoothing, the list of columns and the program version. The default export folder is `~/CV_Analyzer_exports`. Both the data folder and the export folder can be changed under **File → Set default folders…**, and the choice is remembered in `~/.cv_overlay_settings.json`.
 
+### Batch run: a whole folder in parallel
+
+For many experiments, `analyzer/cv_batch.py` analyzes every CV file under a folder without the window, on all processor cores, and writes one CSV per experiment with its settings record, ready for CV Explorer:
+
+```bash
+python analyzer/cv_batch.py "path/to/experiments" --out "path/to/results"
+python analyzer/cv_batch.py "path/to/experiments" --out screening --cycles "10,100,500,1000" --pm 2 --preset Everything
+```
+
+- `--cycles` / `--pm`: only these cycles, each widened by ± pm (e.g. for a quick screening run).
+- `--preset`: Default, Quick, Everything (every family and variant), a preset saved in the program, or a .json selection.
+- Output names follow CV Explorer's `Anion_Station_Electrode_Measurement_Laborant` pattern, guessed from the file **and folder** names. `experiments.csv` lists each source file with its output name and the guessed anion, station and so on, so they can be checked.
+- A file whose result is up to date (same source file, selection, settings, cycles and version) is skipped. Source files are only read.
+- The result is identical to the program's export (`tests/compare_batch.py`).
+
 ### Code layout and tests
 
 The per-cycle metrics live in `analyzer/metric_families.py`, separate from the window code. Each kind of parameter (peaks, charge, onset, fixed potentials, junction) is a *metric family* in one registry, and the table, the analysis loop and the CSV export all read their columns from it. See [docs/metric_families_spec.md](docs/metric_families_spec.md) for the plan this is part of.
@@ -98,6 +113,7 @@ The per-cycle metrics live in `analyzer/metric_families.py`, separate from the w
 ```bash
 python tests/test_metric_families.py                      # unit checks, no window
 python tests/compare_exports.py sample_data/*.mpt          # export identical to main?
+python tests/compare_batch.py --preset Everything --smoothing sg sample_data/*.mpt   # batch = program?
 ```
 
 `compare_exports.py` exports the given files with this checkout and with another git ref (`--ref`, default `main`) and reports every cell that differs.
