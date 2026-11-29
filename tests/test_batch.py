@@ -109,6 +109,21 @@ def test_write_combined_union_of_columns():
     assert lines[2] == 'b,Acetate,,,,,f2,7,,2'
 
 
+def test_names_already_in_pattern_are_kept():
+    root = 'data'
+    paths = [os.path.join(root, 'Acetate_C_35684_UAL-ACT-night_Naomi.mpt'),
+             os.path.join(root, 'Acetate_D_23294_UOS-night_Naomi.mpt'),
+             os.path.join(root, 'Hydroxide_UOS_D_33423_DEINTER.mpt')]
+    names = cv_batch.output_names(paths, root)
+    assert names[paths[0]][0] == 'Acetate_C_35684_UAL-ACT-night_Naomi'
+    assert names[paths[0]][1]['meas'] == 'UAL-ACT-night'
+    assert names[paths[0]][1]['named'] == 'kept'
+    assert names[paths[1]][0] == 'Acetate_D_23294_UOS-night_Naomi'
+    # five fields but in another order: kept too (the pattern cannot tell);
+    # experiments.csv shows it for checking
+    assert names[paths[2]][0] == 'Hydroxide_UOS_D_33423_DEINTER'
+
+
 if __name__ == '__main__':
     tests = [f for n, f in sorted(globals().items()) if n.startswith('test_')]
     for f in tests:
