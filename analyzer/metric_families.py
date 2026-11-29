@@ -599,6 +599,9 @@ class CycleContext:
     # capacitive (non-faradaic) window: the capacitive family's setting,
     # shared with peak integration, which subtracts the current there
     cap_window: Tuple[float, float] = (1.00, 1.10)
+    # a peak found at the very edge of its window is no peak (the extreme of
+    # a monotonic stretch): blank it instead of reporting the edge
+    peak_edge_blank: bool = False
     cache: dict = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     # plausibility warnings: (check key, column or subject, detail), see CHECKS
@@ -645,6 +648,17 @@ class CycleContext:
             c = self.curve(curve)
             aE, aI = find_peak_in_window(c.E, c.I, *self.an_window, kind='anodic')
             cE, cI = find_peak_in_window(c.E, c.I, *self.cath_window, kind='cathodic')
+            if self.peak_edge_blank:
+                tol = max(1.5 * self.e_step(), 1e-4)
+                for kind, (lo, hi) in (('anodic', self.an_window), ('cathodic', self.cath_window)):
+                    e = aE if kind == 'anodic' else cE
+                    if np.isfinite(e) and (e - lo <= tol or hi - e <= tol):
+                        self.flag('peak_edge', f'{kind}_E_{curve}',
+                                  f"{e:.3f} V at the window edge {lo:g}-{hi:g} V: left blank")
+                        if kind == 'anodic':
+                            aE = aI = np.nan
+                        else:
+                            cE = cI = np.nan
             self.cache[key] = (aE, aI, cE, cI)
         return self.cache[key]
 
@@ -658,6 +672,7 @@ class ParamSpec:
     kind: 'numbers' (list of floats), 'range' (two floats, low < high),
           'range_auto' (a range, or empty = the program's own window),
           'number' (one float), 'int' (one whole number >= 1),
+          'bool' (yes / no, a checkbox in the panel),
           'int_auto' (whole number >= 1, or empty = the program's setting).
     lo / hi: allowed bounds for every number (exclusive), or None.
     """
@@ -785,7 +800,7 @@ PEAKS = MetricFamily(
                 'potential E1/2 = (Epa + Epc) / 2 and the width of each peak (FWHM).',
     curves=('raw', 'corr'),
     variants=[Variant('positions', 'Peak potentials and currents',
-                      params={'an_window': None, 'cath_window': None},
+                      params={'an_window': None, 'cath_window': None, 'edge_blank': False},
                       param_spec={
                           'an_window': ParamSpec(
                               'Anodic peak window (V vs RHE)', 'range_auto',
@@ -795,7 +810,13 @@ PEAKS = MetricFamily(
                           'cath_window': ParamSpec(
                               'Cathodic peak window (V vs RHE)', 'range_auto',
                               help='Backward-sweep minimum is searched here. Empty = the window '
-                                   'in the main window. Saved with the preset.')}),
+                                   'in the main window. Saved with the preset.'),
+                          'edge_blank': ParamSpec(
+                              'Peak at the window edge: leave blank', 'bool',
+                              help='A maximum / minimum exactly at the edge of its window is the '
+                                   'end of a slope, not a peak (e.g. in the first cycles, before '
+                                   'the peak forms). On: blank, and a quality warning. Off: the '
+                                   'edge value, as before. Applies to E1/2, dEp and ratio too.')}),
               Variant('ratio', 'Current ratio Ia/|Ic|'),
               Variant('dEp', 'Peak separation dEp'),
               Variant('Ehalf', 'Half-wave potential E1/2 = (Epa + Epc) / 2', default_on=False),
@@ -1496,6 +1517,8 @@ def format_param(spec, value):
         return f"{float(value[0]):g}, {float(value[1]):g}"
     if spec.kind == 'int_auto':
         return '' if value in (None, '') else str(int(value))
+    if spec.kind == 'bool':
+        return 'yes' if value else 'no'
     if spec.kind == 'number':
         return f"{float(value):g}"
     if spec.kind == 'int':
@@ -1539,6 +1562,8 @@ def parse_param(spec, text):
         if len(vals) != 2 or not vals[0] < vals[1]:
             raise ValueError("give two values, low then high")
         return vals
+    if spec.kind == 'bool':
+        return text.lower() in ('yes', 'true', '1', 'on')
     if spec.kind == 'number':
         vals = _numbers(text)
         if len(vals) != 1:
@@ -1600,6 +1625,7 @@ def shared_settings(sel):
         out['an_window'] = tuple(pos['an_window'])
     if pos.get('cath_window'):
         out['cath_window'] = tuple(pos['cath_window'])
+    out['peak_edge_blank'] = bool(pos.get('edge_blank'))
     return out
 
 
