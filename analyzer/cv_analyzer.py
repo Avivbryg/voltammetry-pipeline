@@ -32,6 +32,15 @@ import textwrap
 import json
 import time
 
+# Per-cycle metrics (peaks, charge, onsets, fixed potentials, junction) and
+# the shared numerics. Kept in their own module, without Tk, so the export can
+# be checked headless (tests/compare_exports.py).
+import metric_families as mf
+from metric_families import (
+    integrate_Q, safe_gradient, TARGET_E, JUNCTION_RANGE, _ekey,
+    split_forward_backward, compute_fixedE_metrics,
+)
+
 # Optional SciPy for Savitzky–Golay
 try:
     from scipy.signal import savgol_filter
@@ -421,17 +430,7 @@ def convert_reference(E, ref_type, pH):
     }
     return E + REF.get(ref_type, 0) + 0.059 * pH
 
-# =================== Q integration (length-safe) ===================
-def integrate_Q(I, t):
-    n = len(I)
-    if n == 0:
-        return np.array([], dtype=float)
-    if n == 1:
-        return np.zeros(1, dtype=float)
-    incremental = (I[1:] + I[:-1]) * 0.5 * np.diff(t)
-    out = np.zeros(n, dtype=float)
-    out[1:] = np.cumsum(incremental)
-    return out
+# integrate_Q (Q integration, length-safe) lives in metric_families.py.
 
 # =================== OER subtraction (Mode A) ===================
 def oer_subtract_modeA(E, I):
@@ -604,188 +603,8 @@ def moving_average(y, w):
     ys = np.convolve(ypad, kernel, mode='valid')
     return ys
 
-def safe_gradient(y, x):
-    """
-    Robust dy/dx with same-length output.
-    Handles length mismatch + duplicate x steps.
-    """
-    import numpy as np
-
-    y = np.asarray(y, dtype=float).ravel()
-    x = np.asarray(x, dtype=float).ravel()
-
-    # Align lengths defensively
-    n = min(len(y), len(x))
-    y = y[:n]
-    x = x[:n]
-
-    if n < 3:
-        # not enough points for a stable gradient
-        return np.full(n, np.nan)
-
-    # Fix non-finite values (optional but helps avoid rare crashes)
-    bad = ~(np.isfinite(y) & np.isfinite(x))
-    if np.any(bad):
-        good = ~bad
-        if good.sum() < 3:
-            return np.full(n, np.nan)
-        idx = np.arange(n)
-        y = np.interp(idx, idx[good], y[good])
-        x = np.interp(idx, idx[good], x[good])
-
-    # Avoid zero spacing (duplicate potentials) -> jitter very slightly
-    dx = np.diff(x)
-    if np.any(dx == 0):
-        eps = np.finfo(float).eps * max(1.0, np.nanmax(np.abs(x)))
-        x = x + eps * np.arange(n)
-
-    # Proper dy/dx with correct shape
-    return np.gradient(y, x, edge_order=1)
-
-# ===================== Target currents @ fixed potentials =====================
-
-# Potentials (V vs RHE) at which forward / backward / (fwd-bwd) currents are
-# sampled. Defined once here - both the Analysis table columns and the
-# computation read this list, so they can never drift apart.
-TARGET_E = [1.0, 1.1, 1.2, 1.375, 1.4, 1.45, 1.5, 1.55, 1.6]
-JUNCTION_RANGE = (1.30, 1.37)
-
-
-def _ekey(E):
-    # 1.1 -> "1p1", 1.375 -> "1p375"
-    s = f"{float(E):g}"
-    return s.replace('.', 'p').replace('-', 'm')
-
-def _safe_interp_1d(x, y, xq):
-    """
-    Interpolate y(x) at xq safely.
-    Returns np.nan if xq is out of range or if data is too short.
-    """
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
-    if x.size < 2:
-        return np.nan
-
-    # remove non-finite
-    m = np.isfinite(x) & np.isfinite(y)
-    x = x[m]; y = y[m]
-    if x.size < 2:
-        return np.nan
-
-    # sort by x, and remove duplicates (keep last)
-    order = np.argsort(x)
-    x = x[order]; y = y[order]
-    # unique x
-    ux, idx = np.unique(x, return_index=True)
-    # np.unique keeps first; we want last -> reverse trick
-    ux2, idx2 = np.unique(x[::-1], return_index=True)
-    idx_last = (x.size - 1) - idx2
-    idx_last = np.sort(idx_last)
-    x = x[idx_last]; y = y[idx_last]
-    if x.size < 2:
-        return np.nan
-
-    if xq < x[0] or xq > x[-1]:
-        return np.nan
-
-    return float(np.interp(xq, x, y))
-
-
-def split_forward_backward(E_seq, I_seq):
-    """
-    Split a CV cycle into forward/backward sweeps based on the max E point.
-    Assumes the sequence is time-ordered.
-    """
-    E_seq = np.asarray(E_seq, dtype=float)
-    I_seq = np.asarray(I_seq, dtype=float)
-    if E_seq.size < 4:
-        return None, None, None, None
-
-    # peak E index (turning point)
-    imax = int(np.nanargmax(E_seq))
-    if imax < 1 or imax > E_seq.size - 2:
-        return None, None, None, None
-
-    Ef = E_seq[:imax+1]
-    If = I_seq[:imax+1]
-    Eb = E_seq[imax:]
-    Ib = I_seq[imax:]
-    return Ef, If, Eb, Ib
-
-
-def sample_targets_forward_backward(E_seq, I_seq, targets):
-    """
-    For each target potential, return forward I, backward I, and (forward - backward).
-    """
-    Ef, If, Eb, Ib = split_forward_backward(E_seq, I_seq)
-    out = {}
-    if Ef is None:
-        # fill NaNs
-        for Et in targets:
-            k = _ekey(Et)
-            out[f"I_fwd_{k}"] = np.nan
-            out[f"I_bwd_{k}"] = np.nan
-            out[f"I_for_back_{k}"] = np.nan
-        return out
-
-    # For interpolation we want x ascending.
-    # Forward should be increasing; backward decreasing, so sort each sweep by E for interp.
-    for Et in targets:
-        k = _ekey(Et)
-        I_f = _safe_interp_1d(Ef, If, Et)
-        I_b = _safe_interp_1d(Eb, Ib, Et)  # safe_interp sorts internally
-        out[f"I_fwd_{k}"] = I_f
-        out[f"I_bwd_{k}"] = I_b
-        out[f"I_for_back_{k}"] = (I_f - I_b) if (np.isfinite(I_f) and np.isfinite(I_b)) else np.nan
-
-    return out
-
-
-def find_junction_in_range(E_seq, I_seq, junction_range=(1.30, 1.37), grid_n=250):
-    """
-    Find approximate forward/backward junction (where Ifwd ~= Ibwd) within a given E range.
-    Returns dict: junction_E, junction_I_fwd, junction_I_bwd, junction_for_back
-    """
-    lo, hi = float(junction_range[0]), float(junction_range[1])
-    Ef, If, Eb, Ib = split_forward_backward(E_seq, I_seq)
-    if Ef is None:
-        return {"junction_E": np.nan, "junction_I_fwd": np.nan, "junction_I_bwd": np.nan, "junction_for_back": np.nan}
-
-    grid = np.linspace(lo, hi, int(grid_n))
-    diffs = []
-    Ifs = []
-    Ibs = []
-
-    for Eg in grid:
-        v1 = _safe_interp_1d(Ef, If, Eg)
-        v2 = _safe_interp_1d(Eb, Ib, Eg)
-        Ifs.append(v1)
-        Ibs.append(v2)
-        diffs.append(v1 - v2 if (np.isfinite(v1) and np.isfinite(v2)) else np.nan)
-
-    diffs = np.asarray(diffs, dtype=float)
-    Ifs = np.asarray(Ifs, dtype=float)
-    Ibs = np.asarray(Ibs, dtype=float)
-    m = np.isfinite(diffs)
-    if not np.any(m):
-        return {"junction_E": np.nan, "junction_I_fwd": np.nan, "junction_I_bwd": np.nan, "junction_for_back": np.nan}
-
-    idx = int(np.nanargmin(np.abs(diffs[m])))
-    # map back to grid indices
-    grid_idx = np.where(m)[0][idx]
-    E_j = float(grid[grid_idx])
-    I_f = float(Ifs[grid_idx])
-    I_b = float(Ibs[grid_idx])
-    return {"junction_E": E_j, "junction_I_fwd": I_f, "junction_I_bwd": I_b, "junction_for_back": (I_f - I_b)}
-
-
-def compute_fixedE_metrics(E_seq, I_seq, targets, junction_range):
-    """
-    Convenience wrapper: targets + junction.
-    """
-    out = sample_targets_forward_backward(E_seq, I_seq, targets)
-    out.update(find_junction_in_range(E_seq, I_seq, junction_range=junction_range))
-    return out
+# Currents at fixed potentials, the junction, and the other per-cycle
+# metrics live in metric_families.py (imported at the top).
 
 # =================== Naming settings (File > Naming settings...) ===================
 class NamingSettingsDialog(tk.Toplevel):
@@ -5605,32 +5424,9 @@ class CVApp:
         table_frame = tk.Frame(split)
         split.add(table_frame, minsize=140)
 
-        # v8.12: onset split into RAW and CORR
-        cols = [
-            'file', 'cycle',
-            'anodic_E_raw', 'anodic_I_raw',
-            'cathodic_E_raw', 'cathodic_I_raw',
-            'anodic_E_corr', 'anodic_I_corr',
-            'cathodic_E_corr', 'cathodic_I_corr',
-            'I_ratio_raw', 'I_ratio_corr',
-            'dEp_raw', 'dEp_corr',
-            'Q_end_raw', 'Q_end_corr',
-            'onset_raw_E_p5', 'onset_raw_E_p10', 'onset_raw_E_p15', 'onset_raw_E_p25',
-            'onset_corr_E_p5', 'onset_corr_E_p10', 'onset_corr_E_p15', 'onset_corr_E_p25',
-            'onset_raw_E_k2','onset_raw_E_k3','onset_raw_E_k4','onset_raw_E_k5','onset_raw_E_k8','onset_raw_E_k12','onset_raw_E_k15','onset_raw_E_k20',
-            'onset_corr_E_k2','onset_corr_E_k3','onset_corr_E_k4','onset_corr_E_k5','onset_corr_E_k8','onset_corr_E_k12','onset_corr_E_k15','onset_corr_E_k20',
-
-        ]
-        
-        fixed_cols = []
-        for Et in TARGET_E:
-            k = _ekey(Et)
-            fixed_cols += [f"raw_I_fwd_{k}", f"raw_I_bwd_{k}", f"raw_I_for_back_{k}"]
-        
-        fixed_cols += ["raw_junction_E", "raw_junction_I_fwd", "raw_junction_I_bwd", "raw_junction_for_back"]
-        
-        cols = list(cols) + fixed_cols
-        cols = tuple(cols)
+        # Columns come from the metric-family registry (metric_families.py),
+        # the same list the analysis loop fills and the export writes.
+        cols = tuple(mf.all_columns())
 
 
         self.analysis_tree = ttk.Treeview(table_frame, columns=cols, show='headings', height=8)
@@ -5704,141 +5500,74 @@ class CVApp:
         return out
 
     def _find_peaks_in_window(self, E, I, e_low, e_high, kind='anodic'):
-        E = np.asarray(E, dtype=float)
-        I = np.asarray(I, dtype=float)
-        m = (E >= e_low) & (E <= e_high) & np.isfinite(E) & np.isfinite(I)
-        if np.sum(m) < 3:
-            return np.nan, np.nan
-        Ew = E[m]; Iw = I[m]
-        if kind == 'anodic':
-            idx = int(np.argmax(Iw))
-        else:
-            idx = int(np.argmin(Iw))
-        return float(Ew[idx]), float(Iw[idx])
-    
-    
+        return mf.find_peak_in_window(E, I, e_low, e_high, kind=kind)
+
     def _onset_k_sigma_integrator(self, E, I, e_low, e_high, ks=(2,3,4,5,8,12,15,20), forward_only=True, min_run=None):
-        """
-        Returns dict: {'onset_E_k2': ..., 'onset_E_k3': ..., ...} using an integrator-on-d2 method.
-        - Restricts to forward scan (up to max(E)) if forward_only=True.
-        - Restricts to E window [e_low, e_high].
-        - Uses smoothing for derivatives if enabled (same as derivatives tab).
-        """
-        E = np.asarray(E, dtype=float)
-        I = np.asarray(I, dtype=float)
-    
-        out = {f'onset_E_k{int(k)}': np.nan for k in ks}
-        if len(E) < 10:
-            return out
-    
-        # forward-only branch
-        if forward_only:
-            idx_sw = int(np.argmax(E))
-            E = E[:idx_sw+1]
-            I = I[:idx_sw+1]
-    
-        # window + finite
-        m = (E >= e_low) & (E <= e_high) & np.isfinite(E) & np.isfinite(I)
-        if np.sum(m) < 10:
-            return out
-    
-        Ew = E[m]
-        Iw = I[m]
-    
-        # sort by E for stable derivative/integration
-        o = np.argsort(Ew)
-        Ew = Ew[o]
-        Iw = Iw[o]
-    
-        # min_run from UI (default to your onset_min_run)
+        """{'onset_E_k2': ..., ...}: see metric_families.onset_k_sigma.
+        Uses the derivative smoothing and, by default, the onset_min_run of the UI."""
         if min_run is None:
             try:
                 min_run = int(self.onset_min_run.get())
             except Exception:
                 min_run = 4
-        min_run = max(1, int(min_run))
-    
-        # Smooth current for derivative computation (uses your smoothing toggle)
-        Is = self._maybe_smooth(Iw, for_what='derivatives')
-    
-        # 2nd derivative
-        d1 = safe_gradient(Is, Ew)
-        d2 = safe_gradient(d1, Ew)
-    
-        # integrate only positive curvature
-        dE = np.gradient(Ew)
-        dE[~np.isfinite(dE)] = 0.0
-        integ = np.cumsum(np.maximum(d2, 0.0) * np.abs(dE))
-    
-        # baseline = first 20% of points (at least 10)
-        n0 = max(10, int(0.2 * len(integ)))
-        base = integ[:n0]
-        mu = float(np.nanmean(base))
-        sd = float(np.nanstd(base))
-        if (not np.isfinite(mu)) or (not np.isfinite(sd)) or sd <= 1e-12:
-            return out
-    
-        above_cache = {}  # reuse comparisons per k
-        for k in ks:
-            thr = mu + float(k) * sd
-            above = integ >= thr
-            above_cache[k] = above
-    
-            run = 0
-            for i, a in enumerate(above):
-                if a:
-                    run += 1
-                    if run >= min_run:
-                        out[f'onset_E_k{int(k)}'] = float(Ew[i - min_run + 1])
-                        break
-                else:
-                    run = 0
-    
-        return out
-
+        return mf.onset_k_sigma(E, I, e_low, e_high, ks=ks, forward_only=forward_only,
+                                min_run=min_run,
+                                smooth=lambda y: self._maybe_smooth(y, for_what='derivatives'))
 
     def _onset_percentiles(self, E, I, e_low, e_high, percentiles=(5,10,15,25), forward_only=True):
+        return mf.onset_percentiles(E, I, e_low, e_high, percentiles=percentiles,
+                                    forward_only=forward_only)
+
+    def _cycle_context(self, p, cyc, pH, windows):
+        """CycleContext for one cycle, or None if the cycle has too few points.
+
+        The raw curve is the cycle with non-finite points removed, in time
+        order. The OER correction is always attempted (whatever the checkbox
+        says); when it is not valid, or this is an OCV file, the corr curve is
+        None and every corr column stays empty. The corr curve keeps the same
+        E points as the raw one.
         """
-        Onset = first E within [e_low, e_high] where I crosses a threshold.
-        Threshold is defined as: I_min + (p/100)*(I_max - I_min) computed within the selected region.
-    
-        forward_only=True restricts to forward scan (up to max(E)), preventing mixing with backward branch.
-        """
-        E = np.asarray(E, dtype=float)
-        I = np.asarray(I, dtype=float)
-        if len(E) < 5:
-            return {f'onset_E_p{p}': np.nan for p in percentiles}
-    
-        # Optional: restrict to forward scan
-        if forward_only:
-            idx_sw = int(np.argmax(E))  # switching potential index
-            E = E[:idx_sw+1]
-            I = I[:idx_sw+1]
-    
-        m = (E >= e_low) & (E <= e_high) & np.isfinite(E) & np.isfinite(I)
-        if np.sum(m) < 5:
-            return {f'onset_E_p{p}': np.nan for p in percentiles}
-    
-        Ew = E[m]
-        Iw = I[m]
-    
-        # Sort by E (monotonic in forward branch, so this is safe)
-        order = np.argsort(Ew)
-        Ew = Ew[order]
-        Iw = Iw[order]
-    
-        Imin = float(np.nanmin(Iw))
-        Imax = float(np.nanmax(Iw))
-        if not np.isfinite(Imin) or not np.isfinite(Imax) or (Imax <= Imin):
-            return {f'onset_E_p{p}': np.nan for p in percentiles}
-    
-        res = {}
-        for p in percentiles:
-            thr = Imin + (float(p)/100.0) * (Imax - Imin)
-            idxs = np.where(Iw >= thr)[0]
-            res[f'onset_E_p{p}'] = float(Ew[idxs[0]]) if len(idxs) else np.nan
-    
-        return res
+        E_rhe, t_sel, _Y_raw, _Y_corr, _mask, _I_pk, I_sel, _dbg, is_ocv =             self.get_display_series(p, cyc, pH)
+        if E_rhe is None or len(E_rhe) == 0:
+            return None
+
+        E_rhe = np.asarray(E_rhe, dtype=float)
+        t_sel = np.asarray(t_sel, dtype=float)
+        I_raw = np.asarray(I_sel, dtype=float)
+
+        # same length for E/I/t before any masking
+        m0 = min(len(E_rhe), len(I_raw), len(t_sel))
+        if m0 < 5:
+            return None
+        E0, I0, t0 = E_rhe[:m0], I_raw[:m0], t_sel[:m0]
+
+        I_corr = None
+        if not is_ocv:
+            I_try, _m, dbg = oer_subtract_modeA(E0, I0)
+            if bool(dbg.get('valid', False)) and int(dbg.get('applied', 0)) >= 3:
+                I_corr = np.asarray(I_try, dtype=float)
+
+        E_use, I_use, m_raw, _ = clean_xy(E0, I0)
+        if E_use is None or len(E_use) < 5:
+            return None
+        raw = mf.Curve(E=E_use, I=I_use, t=t0[m_raw])
+
+        corr = None
+        if I_corr is not None:
+            E_c, I_c, m_c, _ = clean_xy(E0[m_raw], I_corr[m_raw])
+            if E_c is not None and len(E_c) >= 5:
+                corr = mf.Curve(E=E_c, I=I_c, t=raw.t[m_c])
+
+        try:
+            min_run = int(self.onset_min_run.get())
+        except Exception:
+            min_run = 4
+        return mf.CycleContext(
+            file=os.path.basename(p), cycle=int(cyc),
+            curves={'raw': raw, 'corr': corr},
+            an_window=windows[0], cath_window=windows[1],
+            junction_range=JUNCTION_RANGE, onset_min_run=min_run,
+            smooth_derivatives=lambda y: self._maybe_smooth(y, for_what='derivatives'))
 
 
     def run_analysis(self, pairs=None, interactive=True):
@@ -5871,6 +5600,8 @@ class CVApp:
             e_an_low = float(self.an_low.get()); e_an_high = float(self.an_high.get())
         except Exception:
             e_cath_low, e_cath_high, e_an_low, e_an_high = 1.25, 1.40, 1.35, 1.50
+        windows = ((e_an_low, e_an_high), (e_cath_low, e_cath_high))
+        self._metric_errors = []
     
         # clear table
         for it in self.analysis_tree.get_children():
@@ -5893,179 +5624,11 @@ class CVApp:
         t_start = time.perf_counter()
     
         for (p, cyc) in pairs:
-            E_rhe, t_sel, Y_raw, Y_corr, mask_corr, I_for_peaks, I_sel, dbg, is_ocv = self.get_display_series(p, cyc, pH)
-            if E_rhe is None or len(E_rhe) == 0:
+            ctx = self._cycle_context(p, cyc, pH, windows)
+            if ctx is None:
                 continue
-    
-            E_rhe = np.asarray(E_rhe, dtype=float)
-            t_sel = np.asarray(t_sel, dtype=float)
-            I_raw = np.asarray(I_sel, dtype=float)
-    
-            # enforce same length for E/I/t before any masking
-            m0 = min(len(E_rhe), len(I_raw), len(t_sel))
-            if m0 < 5:
-                continue
-            E0 = E_rhe[:m0]
-            I0 = I_raw[:m0]
-            t0 = t_sel[:m0]
-    
-            # ============================================================
-            # CORR metrics: ALWAYS attempt OER correction (independent of checkbox)
-            # -> become NaN if correction isn't valid (or OCV)
-            # ============================================================
-            corr_valid = False
-            I_corr = np.full_like(I0, np.nan, dtype=float)
-    
-            if not is_ocv:
-                I_corr_try, mask_try, dbg_try = oer_subtract_modeA(E0, I0)
-                corr_valid = bool(dbg_try.get('valid', False)) and int(dbg_try.get('applied', 0)) >= 3
-                if corr_valid:
-                    I_corr = np.asarray(I_corr_try, dtype=float)
-    
-            # ---------------------------
-            # Clean RAW and keep the mask
-            # ---------------------------
-            E_use, I_raw2, m_raw, _ = clean_xy(E0, I0)  # m_raw is boolean mask for the original E0/I0/t0
-            if E_use is None or len(E_use) < 5:
-                continue
-            t_raw = t0[:m0][m_raw]
-            
-            # ============================================================
-            # FIXED-E sampling (RAW): I at specific potentials for forward/backward/for-back
-            # + junction around 1.30-1.37 V
-            # ============================================================
-            
-            # Use time-ordered cleaned mask points (still time-order, because we take from E0/I0 with m_raw)
-            E_seq_raw = E0[m_raw]
-            I_seq_raw = I0[m_raw]
-            
-            fixed_raw = compute_fixedE_metrics(E_seq_raw, I_seq_raw, targets=TARGET_E, junction_range=JUNCTION_RANGE)
-
-    
-            # -----------------------------------------
-            # Force CORR to use the SAME E-points as RAW
-            # -----------------------------------------
-            if corr_valid:
-                E_corr_masked = E0[m_raw]
-                I_corr_masked = I_corr[m_raw]
-    
-                E_corr_use, I_corr2, m_corr2, _ = clean_xy(E_corr_masked, I_corr_masked)
-                if E_corr_use is None or len(E_corr_use) < 5:
-                    corr_valid = False
-                    E_corr_use = np.array([], dtype=float)
-                    I_corr2 = np.array([], dtype=float)
-                    t_corr = np.array([], dtype=float)
-                else:
-                    t_corr = t_raw[m_corr2]
-            else:
-                E_corr_use = np.array([], dtype=float)
-                I_corr2 = np.array([], dtype=float)
-                t_corr = np.array([], dtype=float)
-    
-            # ---------------------------
-            # RAW peaks + RAW onset + RAW Q
-            # ---------------------------
-            anod_E_raw, anod_I_raw = self._find_peaks_in_window(E_use, I_raw2, e_an_low, e_an_high, kind='anodic')
-            cath_E_raw, cath_I_raw = self._find_peaks_in_window(E_use, I_raw2, e_cath_low, e_cath_high, kind='cathodic')
-            onset_raw = self._onset_percentiles(E_use, I_raw2, e_an_low, e_an_high, percentiles=(5,10,15,25))
-            onset_raw_k = self._onset_k_sigma_integrator(E_use, I_raw2, e_an_low, e_an_high,
-                                                         ks=(2,3,4,5,8,12,15,20),
-                                                         forward_only=True,
-                                                         min_run=int(self.onset_min_run.get()) if hasattr(self, "onset_min_run") else 4)
-            Q_raw_curve = integrate_Q(I_raw2, t_raw)
-            Q_end_raw = float(Q_raw_curve[-1]) if len(Q_raw_curve) else np.nan
-    
-            # ---------------------------
-            # CORR peaks + CORR onset + CORR Q (or NaNs)
-            # ---------------------------
-            if corr_valid:
-                anod_E_corr, anod_I_corr = self._find_peaks_in_window(E_corr_use, I_corr2, e_an_low, e_an_high, kind='anodic')
-                cath_E_corr, cath_I_corr = self._find_peaks_in_window(E_corr_use, I_corr2, e_cath_low, e_cath_high, kind='cathodic')
-                onset_corr = self._onset_percentiles(E_corr_use, I_corr2, e_an_low, e_an_high, percentiles=(5,10,15,25))
-                onset_corr_k = self._onset_k_sigma_integrator(E_corr_use, I_corr2, e_an_low, e_an_high,
-                                                              ks=(2,3,4,5,8,12,15,20),
-                                                              forward_only=True,
-                                                              min_run=int(self.onset_min_run.get()) if hasattr(self, "onset_min_run") else 4)
-                Q_corr_curve = integrate_Q(I_corr2, t_corr)
-                Q_end_corr = float(Q_corr_curve[-1]) if len(Q_corr_curve) else np.nan
-            else:
-                anod_E_corr = anod_I_corr = np.nan
-                cath_E_corr = cath_I_corr = np.nan
-                onset_corr = {f'onset_E_p{pp}': np.nan for pp in (5,10,15,25)}
-                onset_corr_k = {f'onset_E_k{int(k)}': np.nan for k in (2,3,4,5,8,12,15,20)}
-                Q_end_corr = np.nan
-    
-            # ---------------------------
-            # ratios and deltaEp
-            # ---------------------------
-            I_ratio_raw = (anod_I_raw / abs(cath_I_raw)) if (np.isfinite(anod_I_raw) and np.isfinite(cath_I_raw) and cath_I_raw != 0) else np.nan
-            I_ratio_corr = (anod_I_corr / abs(cath_I_corr)) if (np.isfinite(anod_I_corr) and np.isfinite(cath_I_corr) and cath_I_corr != 0) else np.nan
-    
-            dEp_raw = (anod_E_raw - cath_E_raw) if (np.isfinite(anod_E_raw) and np.isfinite(cath_E_raw)) else np.nan
-            dEp_corr = (anod_E_corr - cath_E_corr) if (np.isfinite(anod_E_corr) and np.isfinite(cath_E_corr)) else np.nan
-    
-            # ---------------------------
-            # Build row dict matching the columns list in _build_analysis_tab
-            # ---------------------------
-                        # ---------------------------
-            # Build row dict matching the columns list in _build_analysis_tab
-            # ---------------------------
-            row = {
-                'file': os.path.basename(p),
-                'cycle': int(cyc),
-
-                'anodic_E_raw': anod_E_raw, 'anodic_I_raw': anod_I_raw,
-                'cathodic_E_raw': cath_E_raw, 'cathodic_I_raw': cath_I_raw,
-
-                'anodic_E_corr': anod_E_corr, 'anodic_I_corr': anod_I_corr,
-                'cathodic_E_corr': cath_E_corr, 'cathodic_I_corr': cath_I_corr,
-
-                'I_ratio_raw': I_ratio_raw,
-                'I_ratio_corr': I_ratio_corr,
-
-                'dEp_raw': dEp_raw,
-                'dEp_corr': dEp_corr,
-
-                'Q_end_raw': Q_end_raw,
-                'Q_end_corr': Q_end_corr,
-
-                # Percentile onsets
-                'onset_raw_E_p5':  onset_raw.get('onset_E_p5',  np.nan),
-                'onset_raw_E_p10': onset_raw.get('onset_E_p10', np.nan),
-                'onset_raw_E_p15': onset_raw.get('onset_E_p15', np.nan),
-                'onset_raw_E_p25': onset_raw.get('onset_E_p25', np.nan),
-
-                'onset_corr_E_p5':  onset_corr.get('onset_E_p5',  np.nan),
-                'onset_corr_E_p10': onset_corr.get('onset_E_p10', np.nan),
-                'onset_corr_E_p15': onset_corr.get('onset_E_p15', np.nan),
-                'onset_corr_E_p25': onset_corr.get('onset_E_p25', np.nan),
-
-                # k-sigma onsets (RAW)
-                'onset_raw_E_k2':  onset_raw_k.get('onset_E_k2',  np.nan),
-                'onset_raw_E_k3':  onset_raw_k.get('onset_E_k3',  np.nan),
-                'onset_raw_E_k4':  onset_raw_k.get('onset_E_k4',  np.nan),
-                'onset_raw_E_k5':  onset_raw_k.get('onset_E_k5',  np.nan),
-                'onset_raw_E_k8':  onset_raw_k.get('onset_E_k8',  np.nan),
-                'onset_raw_E_k12': onset_raw_k.get('onset_E_k12', np.nan),
-                'onset_raw_E_k15': onset_raw_k.get('onset_E_k15', np.nan),
-                'onset_raw_E_k20': onset_raw_k.get('onset_E_k20', np.nan),
-
-                # k-sigma onsets (CORR)
-                'onset_corr_E_k2':  onset_corr_k.get('onset_E_k2',  np.nan),
-                'onset_corr_E_k3':  onset_corr_k.get('onset_E_k3',  np.nan),
-                'onset_corr_E_k4':  onset_corr_k.get('onset_E_k4',  np.nan),
-                'onset_corr_E_k5':  onset_corr_k.get('onset_E_k5',  np.nan),
-                'onset_corr_E_k8':  onset_corr_k.get('onset_E_k8',  np.nan),
-                'onset_corr_E_k12': onset_corr_k.get('onset_E_k12', np.nan),
-                'onset_corr_E_k15': onset_corr_k.get('onset_E_k15', np.nan),
-                'onset_corr_E_k20': onset_corr_k.get('onset_E_k20', np.nan),
-                # Add fixed-E metrics into the row (RAW)
-                # Prefix them to avoid collisions with other metrics
-                
-
-            }
-            for k, v in fixed_raw.items():
-                row["raw_" + k] = v
+            row = mf.analyze_cycle(ctx)
+            self._metric_errors.extend(ctx.errors)
 
             # Keep row for later use
             self.analysis_rows.append(row)
@@ -6616,6 +6179,17 @@ class CVApp:
                  f"({100.0 * corr_ok / n_rows:.0f}%)"
                  + ("" if corr_ok == n_rows else "   ->  all *_corr metrics blank for the rest")
                  + "\n\n", tag)
+
+        # A metric family that raised on a cycle left its columns blank
+        # there (metric_families.analyze_cycle); say which and why.
+        errs = getattr(self, '_metric_errors', [])
+        if errs:
+            T.insert('end', f"  METRIC ERRORS ({len(errs)}):\n", 'bad')
+            for e in errs[:30]:
+                T.insert('end', f"      {e}\n")
+            if len(errs) > 30:
+                T.insert('end', f"      ... and {len(errs) - 30} more\n")
+            T.insert('end', "\n")
 
         partial = [(c, st[1]) for c, st in stats_rows if st[1] > 0]
 
