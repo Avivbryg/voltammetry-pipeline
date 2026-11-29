@@ -1,6 +1,6 @@
 # Metric families: spec for the next CV Analyzer upgrade
 
-Status: step 1 (refactor) done; steps 2-4 planned. Written as the starting point for the work in Claude Code.
+Status: steps 1 (refactor) and 2 (Metrics panel, presets, settings record) done; steps 3-4 planned. Written as the starting point for the work in Claude Code.
 
 ## Goal
 
