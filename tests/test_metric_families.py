@@ -480,6 +480,28 @@ def test_fwhm_blank_when_peak_not_inside_window():
     assert np.isfinite(row['FWHM_cath_raw'])
 
 
+# ---- a peak at the window edge: blank when asked ----
+
+def test_peak_at_edge_blank_option():
+    sel = _peaks_sel()
+    flags, row = _flags(gaussian_cycle(), sel, an_window=(1.30, 1.40))   # peak at 1.42: cut
+    assert np.isfinite(row['anodic_E_raw'])                  # default: the edge value
+    sel['families']['peaks']['variants']['positions']['params']['edge_blank'] = True
+    ctx = mf.CycleContext(file='q.mpt', cycle=1, curves={'raw': gaussian_cycle(), 'corr': None},
+                          **{**mf.shared_settings(sel), 'an_window': (1.30, 1.40)})
+    row = mf.analyze_cycle(ctx, mf.build_families(sel))
+    assert np.isnan(row['anodic_E_raw']) and np.isnan(row['anodic_I_raw'])
+    assert np.isnan(row['Ehalf_raw'])                        # depends on the anodic peak
+    assert np.isfinite(row['cathodic_E_raw'])                # the cathodic peak is inside
+    assert any(k == 'peak_edge' and 'blank' in d for k, _, d in ctx.flags)
+
+
+def test_bool_param_round_trip():
+    spec = mf.PEAKS.variants[0].param_spec['edge_blank']
+    assert mf.parse_param(spec, mf.format_param(spec, True)) is True
+    assert mf.parse_param(spec, mf.format_param(spec, False)) is False
+
+
 if __name__ == '__main__':
     tests = [f for n, f in sorted(globals().items()) if n.startswith('test_')]
     for f in tests:

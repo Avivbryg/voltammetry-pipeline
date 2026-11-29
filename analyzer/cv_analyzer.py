@@ -3230,10 +3230,14 @@ class MetricsDialog(tk.Toplevel):
             lab = tk.Label(row, text=spec.label + ":", anchor='w')
             lab.pack(side='left')
             sv = self.params[(fam.key, var.key, name)] = tk.StringVar()
-            ent = tk.Entry(row, textvariable=sv, width=28 if spec.kind == 'numbers' else 12)
+            if spec.kind == 'bool':      # yes / no: a checkbox on the same variable
+                ent = tk.Checkbutton(row, variable=sv, onvalue='yes', offvalue='no')
+                ent.pack(side='left', padx=(2, 0))
+            else:
+                ent = tk.Entry(row, textvariable=sv, width=28 if spec.kind == 'numbers' else 12)
             if spec.kind == 'numbers':   # lists can be long: use the whole card width
                 ent.pack(side='left', padx=(6, 0), fill='x', expand=True)
-            else:
+            elif spec.kind != 'bool':
                 ent.pack(side='left', padx=(6, 0))
             sv.trace_add('write', lambda *_: self._changed())
             self.entries[(fam.key, var.key, name)] = ent
@@ -3345,7 +3349,8 @@ class MetricsDialog(tk.Toplevel):
                     w.config(state='normal' if von else 'disabled')
                 for name in var.param_spec:
                     key = (fam.key, var.key, name)
-                    self.entries[key].config(bg=self.ERR_BG if key in errors else 'white')
+                    if isinstance(self.entries[key], tk.Entry):
+                        self.entries[key].config(bg=self.ERR_BG if key in errors else 'white')
 
             # columns of this family alone
             one = dict(sel)
