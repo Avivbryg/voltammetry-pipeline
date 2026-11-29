@@ -2789,5 +2789,10 @@ def install_appendix_tab(app):
 
 if __name__ == "__main__":
     app = CVExplorer()
+    try:
+        from screening_tab import install_screening_tab
+        install_screening_tab(app)  # "Screening": target vs every parameter, across experiments
+    except Exception as e:          # the rest of the Explorer works without it
+        print(f"[WARN] Screening tab not available: {e}")
     install_appendix_tab(app)  # adds the "Appendix Page" tab + "→ Appendix page" button
     app.mainloop()
