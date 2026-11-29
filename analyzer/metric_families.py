@@ -601,6 +601,22 @@ class CycleContext:
     cap_window: Tuple[float, float] = (1.00, 1.10)
     cache: dict = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
+    # plausibility warnings: (check key, column or subject, detail), see CHECKS
+    flags: list = field(default_factory=list)
+    # the row being built; the quality family reads the other families' values
+    row: Optional[dict] = None
+
+    def flag(self, key, subject, detail=''):
+        self.flags.append((key, subject, detail))
+
+    def e_step(self):
+        """Typical potential step of the raw curve (V), for edge tolerances."""
+        if 'e_step' not in self.cache:
+            c = self.curve('raw')
+            d = np.abs(np.diff(c.E)) if c is not None and len(c.E) > 1 else np.array([])
+            d = d[np.isfinite(d) & (d > 0)]
+            self.cache['e_step'] = float(np.median(d)) if d.size else 1e-3
+        return self.cache['e_step']
 
     def curve(self, name):
         return self.curves.get(name)
@@ -641,6 +657,7 @@ class ParamSpec:
 
     kind: 'numbers' (list of floats), 'range' (two floats, low < high),
           'range_auto' (a range, or empty = the program's own window),
+          'number' (one float), 'int' (one whole number >= 1),
           'int_auto' (whole number >= 1, or empty = the program's setting).
     lo / hi: allowed bounds for every number (exclusive), or None.
     """
@@ -789,6 +806,7 @@ def _onset_columns(v, curve):
 def _onset_compute(ctx, v, curve):
     c = ctx.curve(curve)
     lo, hi = _onset_window(ctx, v)
+    ctx.cache[('onset_window', v.key)] = (lo, hi)   # for the plausibility checks
     if v.key == 'percentile':
         ps = tuple(v.params['percentiles'])
         res = onset_percentiles(c.E, c.I, lo, hi, percentiles=ps)
@@ -803,11 +821,24 @@ def _onset_compute(ctx, v, curve):
     if v.key == 'abs':
         xs = v.params['thresholds_mA']
         res = onset_absolute(c.E, c.I, lo, hi, xs, min_run=_min_run(ctx, v))
+        Ew, Iw = forward_window(c.E, c.I, lo, hi)
+        for x in xs:
+            if np.isnan(res[x]) and Iw.size and Iw[0] >= float(x):
+                ctx.flag('onset_window', f'onset_abs{_ekey(x)}mA_{curve}',
+                         f"already {Iw[0]:.3g} mA at {lo:g} V")
         return {f'onset_abs{_ekey(x)}mA_{curve}': res[x] for x in xs}
     if v.key == 'baseline':
         ns = v.params['n_sigmas']
         base = _baseline(ctx, curve, v.params['baseline_window'])
         res = onset_above_baseline(c.E, c.I, lo, hi, base, ns, min_run=_min_run(ctx, v))
+        Ew, Iw = forward_window(c.E, c.I, lo, hi)
+        a, b, sd, _ = base
+        if Iw.size and np.isfinite(sd) and sd > 0:
+            excess0 = Iw[0] - (a * Ew[0] + b)
+            for n in ns:
+                if np.isnan(res[n]) and excess0 >= float(n) * sd:
+                    ctx.flag('onset_window', f'onset_base{_ekey(n)}sd_{curve}',
+                             f"already above the baseline at {lo:g} V")
         return {f'onset_base{_ekey(n)}sd_{curve}': res[n] for n in ns}
     if v.key == 'tangent':
         base = _baseline(ctx, curve, v.params['baseline_window'])
@@ -1029,10 +1060,190 @@ INTEGRATION = MetricFamily(
     default_on=False)
 
 
+# ---- Quality: plausibility checks ----
+#
+# The checks only warn: they never change or remove a value. Each warning
+# names the check, the column (or window) and a short detail; the report
+# groups them and says what to change. The family is on in the Default
+# preset (the checks add no columns); flag columns and scan information are
+# optional variants.
+
+CHECKS = {
+    # key: (title, what to do)
+    'peak_edge': (
+        "Peak at the edge of its window",
+        "The real peak is probably outside the window: widen the anodic / cathodic "
+        "window in the main window."),
+    'onset_window': (
+        "Onset at the start of its window",
+        "The current already rises at the start of the onset window: start the window "
+        "lower (Metrics… > Onset potential)."),
+    'charge_sign': (
+        "Peak charge with the wrong sign",
+        "The integration window contains current of the opposite direction (with urea, "
+        "for example, the backward sweep stays anodic above about 1.33 V): narrow the "
+        "window to the peak (Metrics… > Peak integration)."),
+    'oer_flip': (
+        "OER correction reverses the anodic charge",
+        "Qa is positive on the raw curve and negative after the OER correction: the "
+        "correction is too large in this window; use the raw value."),
+    'ratio': (
+        "QcQa above the plausible maximum",
+        "More charge comes back on reduction than went in on oxidation: check the windows "
+        "and the baseline."),
+    'target_outside': (
+        "Potential outside the scanned range",
+        "The scan does not reach this potential, so the column stays empty: remove it or "
+        "use a lower one (Metrics… > Currents at fixed potentials)."),
+    'capacitive': (
+        "Capacitive window is not capacitive",
+        "The forward current is not above the backward current there: move the capacitive "
+        "window to a range without redox current (Metrics… > Capacitive current)."),
+    'few_points': (
+        "Too few points in a window",
+        "The window is narrow for the potential step of the data: widen it."),
+}
+CHECK_KEYS = list(CHECKS)
+
+
+def _ekey_value(k):
+    return float(k.replace('m', '-').replace('p', '.'))
+
+
+def _branch_count(c, branch, lo, hi):
+    return int(sum(s.size for s in branch_segments(c.E, branch, lo, hi)))
+
+
+def plausibility_checks(ctx, row, qcqa_max=1.5, min_points=10):
+    """Add warnings to ctx.flags for the values in `row`."""
+    tol = max(1.5 * ctx.e_step(), 1e-4)
+    fin = lambda x: isinstance(x, (int, float, np.floating)) and np.isfinite(x)
+    raw = ctx.curve('raw')
+
+    for col, val in row.items():
+        if not isinstance(col, str):
+            continue
+        # peaks at a window edge
+        for kind, (lo, hi) in (('anodic', ctx.an_window), ('cathodic', ctx.cath_window)):
+            if col.startswith(f'{kind}_E_') and fin(val) and (val - lo <= tol or hi - val <= tol):
+                ctx.flag('peak_edge', col, f"{val:.3f} V, window {lo:g}-{hi:g} V")
+        # legacy onsets at the start of their window
+        if col.startswith('onset_') and '_E_' in col and fin(val):
+            vkey = 'percentile' if '_E_p' in col else 'ksigma'
+            lo, hi = ctx.cache.get(('onset_window', vkey), ctx.an_window)
+            if val - lo <= tol:
+                ctx.flag('onset_window', col, f"{val:.3f} V, window starts at {lo:g} V")
+        # peak charges
+        if col.startswith('Qa_') and fin(val) and val < 0:
+            other = row.get(col[:-5] + '_raw') if col.endswith('_corr') else None
+            if fin(other) and other > 0:
+                ctx.flag('oer_flip', col, f"{val:.3g} mA*s (raw {other:.3g})")
+            else:
+                ctx.flag('charge_sign', col, f"Qa = {val:.3g} mA*s < 0")
+        if col.startswith('Qc_') and fin(val) and val > 0:
+            ctx.flag('charge_sign', col, f"Qc = {val:.3g} mA*s > 0")
+        if col.startswith('QcQa_') and fin(val) and val > qcqa_max:
+            ctx.flag('ratio', col, f"{val:.3g} > {qcqa_max:g}")
+        # capacitive window
+        if col.startswith('cap_Ihalf_') and fin(val) and val <= 0:
+            ctx.flag('capacitive', col, f"forward {row.get('cap_Ifwd_raw', np.nan):.3g} mA, "
+                                        f"backward {row.get('cap_Ibwd_raw', np.nan):.3g} mA")
+        # fixed potentials the scan does not reach
+        if col.startswith('raw_I_fwd_') and not fin(val) and raw is not None and len(raw.E):
+            try:
+                Et = _ekey_value(col[len('raw_I_fwd_'):])
+            except ValueError:
+                continue
+            e0, e1 = float(np.nanmin(raw.E)), float(np.nanmax(raw.E))
+            if Et < e0 or Et > e1:
+                ctx.flag('target_outside', col[len('raw_I_fwd_'):].replace('p', '.') + ' V',
+                         f"scan reaches {e0:.4f}-{e1:.4f} V")
+
+    # windows with too few points (raw curve), for the families that use them
+    if raw is not None and len(raw.E):
+        has = lambda *pre: any(isinstance(c, str) and c.startswith(pre) for c in row)
+        wins = []
+        if has('anodic_', 'onset_', 'Qa_'):
+            wins.append(('anodic window', 'fwd', ctx.an_window))
+        if has('cathodic_', 'Qc_'):
+            wins.append(('cathodic window', 'bwd', ctx.cath_window))
+        if has('cap_', 'Qa_cap', 'Qc_cap'):
+            wins.append(('capacitive window (forward)', 'fwd', ctx.cap_window))
+            wins.append(('capacitive window (backward)', 'bwd', ctx.cap_window))
+        for name, branch, (lo, hi) in wins:
+            n = _branch_count(raw, branch, lo, hi)
+            if n < min_points:
+                ctx.flag('few_points', name, f"{n} points in {lo:g}-{hi:g} V")
+
+
+def _quality_columns(v, curve):
+    if v.key == 'checks':
+        return []
+    if v.key == 'flags':
+        return [f'flag_{k}' for k in CHECK_KEYS] + ['flag_count']
+    if v.key == 'info':
+        return ['scan_rate_mVs', 'E_min', 'E_max', 'n_points']
+    raise KeyError(v.key)
+
+
+def _quality_compute(ctx, v, curve):
+    if v.key in ('checks', 'flags'):
+        if not ctx.cache.get('checks_done'):
+            p = v.params if v.key == 'checks' else ctx.cache.get('checks_params', {})
+            plausibility_checks(ctx, ctx.row or {}, qcqa_max=p.get('qcqa_max', 1.5),
+                                min_points=p.get('min_points', 10))
+            ctx.cache['checks_done'] = True
+            ctx.cache['checks_params'] = p
+        if v.key == 'checks':
+            return {}
+        keys = {k for k, _, _ in ctx.flags}
+        out = {f'flag_{k}': int(k in keys) for k in CHECK_KEYS}
+        out['flag_count'] = len(ctx.flags)
+        return out
+    if v.key == 'info':
+        c = ctx.curve('raw')
+        sr = ctx.scan_rate()
+        return {'scan_rate_mVs': sr * 1000 if np.isfinite(sr) else np.nan,
+                'E_min': float(np.nanmin(c.E)), 'E_max': float(np.nanmax(c.E)),
+                'n_points': int(len(c.E))}
+    raise KeyError(v.key)
+
+
+QUALITY = MetricFamily(
+    key='quality', label='Quality checks',
+    description='Checks whether the values are plausible (peak at a window edge, charge with '
+                'the wrong sign, a potential the scan does not reach, ...) and lists the '
+                'problems in the report with what to change. Nothing is changed or removed. '
+                'Optionally adds flag columns and scan information to the export.',
+    curves=('raw',),
+    variants=[
+        Variant('checks', 'Plausibility warnings in the report',
+                params={'qcqa_max': 1.5, 'min_points': 10},
+                param_spec={
+                    'qcqa_max': ParamSpec('Largest plausible QcQa', 'number', lo=0,
+                                          help='QcQa above this is reported.'),
+                    'min_points': ParamSpec('Fewest points in a window', 'int',
+                                            help='A peak, onset or capacitive window with '
+                                                 'fewer points on its sweep is reported.')}),
+        Variant('flags', 'Flag columns in the export', default_on=False,
+                params={},
+                param_spec={}),
+        Variant('info', 'Scan information columns', default_on=False,
+                params={}, param_spec={}),
+    ],
+    compute=_quality_compute, columns=_quality_columns)
+
+
+def quality_enabled(sel):
+    q = normalize_selection(sel)['families']['quality']
+    return q['on'] and (q['variants']['checks']['on'] or q['variants']['flags']['on'])
+
+
 # ===================== Registry and loop =====================
 
 # Display and export order.
-METRIC_FAMILIES = [PEAKS, CHARGE, ONSET, FIXED_E, JUNCTION, CAPACITIVE, INTEGRATION]
+# QUALITY last: its checks read the values of all the others.
+METRIC_FAMILIES = [PEAKS, CHARGE, ONSET, FIXED_E, JUNCTION, CAPACITIVE, INTEGRATION, QUALITY]
 
 ID_COLUMNS = ['file', 'cycle']
 
@@ -1063,6 +1274,7 @@ def analyze_cycle(ctx, families=None):
     """
     families = build_families(default_selection()) if families is None else families
     row = {'file': ctx.file, 'cycle': int(ctx.cycle)}
+    ctx.row = row
     for fam, v, curve in _iter_units(families):
         cols = fam.columns(v, curve)
         if ctx.curve(curve) is None:
@@ -1198,6 +1410,10 @@ def format_param(spec, value):
         return f"{float(value[0]):g}, {float(value[1]):g}"
     if spec.kind == 'int_auto':
         return '' if value in (None, '') else str(int(value))
+    if spec.kind == 'number':
+        return f"{float(value):g}"
+    if spec.kind == 'int':
+        return str(int(value))
     return str(value)
 
 
@@ -1237,6 +1453,22 @@ def parse_param(spec, text):
         if len(vals) != 2 or not vals[0] < vals[1]:
             raise ValueError("give two values, low then high")
         return vals
+    if spec.kind == 'number':
+        vals = _numbers(text)
+        if len(vals) != 1:
+            raise ValueError("give one number")
+        x = vals[0]
+        if (spec.lo is not None and x <= spec.lo) or (spec.hi is not None and x >= spec.hi):
+            raise ValueError(f"{x:g} is out of range")
+        return x
+    if spec.kind == 'int':
+        try:
+            n = int(text)
+        except ValueError:
+            raise ValueError("a whole number")
+        if n < 1:
+            raise ValueError("at least 1")
+        return n
     if spec.kind == 'int_auto':
         if text == '':
             return None

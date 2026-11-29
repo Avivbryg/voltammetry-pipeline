@@ -3336,6 +3336,32 @@ PARAM_HELP = [
      "חוזר בחיזור. עם אוריאה הזרם נשאר אנודי בחלק מהסריקה אחורה, ולכן Qc חיובי פירושו שהחלון "
      "הקתודי נכנס לאזור הזה: יש לצמצם את החלון לפיק החיזור."),
 
+    ('section', "Quality checks", "בדיקות איכות"),
+    ('', "After every run the values are checked for plausibility, and the report lists "
+         "the problems near the top, with the cycles and what to change: a peak at the edge "
+         "of its window, an onset at the start of its window, a peak charge with the wrong "
+         "sign, an OER correction that reverses the charge, QcQa above the plausible maximum, "
+         "a potential the scan does not reach, a capacitive window that is not capacitive, "
+         "and windows with too few points. Cycles with a warning are shaded in the table. "
+         "Nothing is changed or removed. The limits and the checks themselves are set "
+         "under Metrics… > Quality checks.",
+     "אחרי כל הרצה הערכים נבדקים אם הם הגיוניים, והדוח מציג את הבעיות בראשו, עם המחזורים "
+     "ומה כדאי לשנות: פיק בקצה החלון שלו, onset בתחילת החלון, מטען פיק בסימן הפוך, תיקון OER "
+     "שהופך את סימן המטען, QcQa מעל המקסימום הסביר, פוטנציאל שהסריקה לא מגיעה אליו, חלון "
+     "קיבולי שאינו קיבולי, וחלונות עם מעט מדי נקודות. מחזורים עם אזהרה מסומנים ברקע צהוב "
+     "בטבלה. שום ערך לא משתנה או נמחק. את הגבולות ואת הבדיקות עצמן קובעים ב-Metrics… > "
+     "Quality checks."),
+    ('flag_<check>, flag_count  (optional)',
+     "1 if the cycle failed that check, 0 if not, and the number of warnings in the cycle, "
+     "so problem cycles can be filtered in the CV Explorer or in Excel.",
+     "1 אם המחזור נכשל בבדיקה, 0 אם לא, ומספר האזהרות במחזור, כדי שאפשר יהיה לסנן מחזורים "
+     "בעייתיים ב-CV Explorer או ב-Excel."),
+    ('scan_rate_mVs, E_min, E_max, n_points  (optional)',
+     "Detected scan rate (mV/s), the lowest and highest potential actually reached, and the "
+     "number of points in the cycle.",
+     "מהירות הסריקה שזוהתה (mV/s), הפוטנציאל הנמוך והגבוה ביותר שהושגו בפועל, ומספר "
+     "הנקודות במחזור."),
+
     ('section', "Currents at fixed potentials", "זרמים בפוטנציאלים קבועים"),
     ('raw_I_fwd_<E>, raw_I_bwd_<E>, raw_I_for_back_<E>',
      "The cycle is split at its highest potential into a forward and a backward sweep. "
@@ -3659,6 +3685,8 @@ class MetricsDialog(tk.Toplevel):
                 t.insert('end', "Fix the highlighted setting to see the columns.")
             elif not fon:
                 t.insert('end', "This family is off: it adds no columns.")
+            elif not cols and any(self.vars[(fam.key, v.key, 'on')].get() for v in fam.variants):
+                t.insert('end', "No columns: the results of what is on here appear in the report.")
             elif not cols:
                 t.insert('end', "No variant is on: this family adds no columns.")
             else:
@@ -5990,6 +6018,7 @@ class CVApp:
             tv.column(c, width=120, anchor='center', stretch=False)
         tv.column('file', width=240, anchor='w', stretch=False)
         tv.column('cycle', width=60, anchor='center', stretch=False)
+        tv.tag_configure('warn', background='#fff1c2')
         if hasattr(self, 'metrics_label'):
             self.metrics_label.config(
                 text=f"Metrics: {self.metric_preset_label()}  ·  {len(cols) - 2} columns")
@@ -6160,6 +6189,9 @@ class CVApp:
         windows = ((e_an_low, e_an_high), (e_cath_low, e_cath_high))
         self._metric_errors = []
         self._corr_valid_count = 0
+        # plausibility warnings: (file, cycle, check, column, detail)
+        self._quality = []
+        check_quality = mf.quality_enabled(self.metric_selection)
         families = mf.build_families(self.metric_selection)
         # Recorded now, not at export: the export must describe this run even
         # if pH or a window is changed in between.
@@ -6196,14 +6228,18 @@ class CVApp:
             row = mf.analyze_cycle(ctx, families)
             self._metric_errors.extend(ctx.errors)
             self._corr_valid_count += ctx.curve('corr') is not None
+            if check_quality:
+                self._quality += [(ctx.file, ctx.cycle, k, col, det) for k, col, det in ctx.flags]
 
             # Keep row for later use
             self.analysis_rows.append(row)
             self.analysis_map[(p, cyc)] = row
 
-            # Insert row into table (respect the visible columns order)
+            # Insert row into table (respect the visible columns order);
+            # a cycle with a plausibility warning is shaded
             vals = [fmt(row.get(c, np.nan)) for c in cols]
-            self.analysis_tree.insert('', 'end', values=vals)
+            tags = ('warn',) if check_quality and ctx.flags else ()
+            self.analysis_tree.insert('', 'end', values=vals, tags=tags)
 
         # Statistics report
         # Wall time of the analysis itself (reading + metrics + table),
@@ -6614,6 +6650,42 @@ class CVApp:
         except Exception as e:
             messagebox.showwarning("Report", f"Could not copy: {e}")
 
+    def _report_quality(self, T, W, n_rows):
+        """Plausibility warnings, grouped by check and column, each check with
+        what to change. Placed near the top of the report: a value that is
+        not plausible matters more than its statistics."""
+        if not mf.quality_enabled(self.metric_selection):
+            return
+        q = getattr(self, '_quality', [])
+        T.insert('end', "PLAUSIBILITY CHECKS\n", 'big')
+        T.insert('end', "-" * W + "\n")
+        if not q:
+            T.insert('end', "  No warnings: every computed value passed the checks.\n\n", 'good')
+            return
+        n_warn = len({(f, c) for f, c, *_ in q})
+        T.insert('end', f"  {n_warn}/{n_rows} cycle(s) have a warning (shaded in the table). "
+                        "Values are not changed; check them before use.\n\n", 'bad')
+        groups = {}
+        for f, c, key, subj, det in q:
+            groups.setdefault(key, {}).setdefault(subj, []).append((f, c, det))
+        for key in mf.CHECK_KEYS:
+            if key not in groups:
+                continue
+            title, advice = mf.CHECKS[key]
+            T.insert('end', f"  ⚠ {title}\n", 'bold')
+            for subj, hits in groups[key].items():
+                per_file = {}
+                for f, c, _ in hits:
+                    per_file.setdefault(f, set()).add(c)
+                where = "; ".join(f"{f}: {self._fmt_ranges(sorted(cs))}"
+                                  for f, cs in per_file.items())
+                if len(where) > 160:   # scattered cycles: keep the report readable
+                    where = where[:160].rsplit(',', 1)[0] + ", …"
+                n = sum(len(cs) for cs in per_file.values())
+                T.insert('end', f"      {subj:<26} {n}/{n_rows} cycle(s)   e.g. {hits[0][2]}\n")
+                T.insert('end', f"      {'':<26} {where}\n")
+            T.insert('end', f"      → {advice}\n\n")
+
     def _build_analysis_report(self):
         """Report shown in the Analysis tab after a run.
 
@@ -6692,6 +6764,9 @@ class CVApp:
             else:
                 T.insert('end', f"  {f}\n")
         T.insert('end', "\n")
+
+        # ============ 1b. plausibility warnings (Quality checks) ============
+        self._report_quality(T, W, n_rows)
 
         # ================== 2. key parameters ====================
         KEY_COLS = [
