@@ -1454,9 +1454,19 @@ def _quick_selection():
     return sel
 
 
+def _everything_selection():
+    sel = default_selection()
+    for fam in sel['families'].values():
+        fam['on'] = True
+        for v in fam['variants'].values():
+            v['on'] = True
+    return sel
+
+
 BUILTIN_PRESETS = {
-    'Default': default_selection,   # every parameter, with the values used so far
-    'Quick': _quick_selection,      # peaks, charge and a few fixed potentials
+    'Default': default_selection,      # every parameter, with the values used so far
+    'Quick': _quick_selection,         # peaks, charge and a few fixed potentials
+    'Everything': _everything_selection,  # every family and variant, for screening
 }
 
 
