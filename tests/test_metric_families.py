@@ -152,7 +152,7 @@ def test_normalize_keeps_known_drops_unknown():
     assert sel['families']['peaks']['on'] is False
     assert sel['families']['peaks']['curves'] == ['raw']
     assert 'gone' not in sel['families']
-    assert sel['families']['onset']['variants']['ksigma']['params'] == {'ks': [3], 'min_run': None}
+    assert sel['families']['onset']['variants']['ksigma']['params'] == {'ks': [3], 'min_run': None, 'window': None}
     assert sel['families']['charge'] == mf.default_selection()['families']['charge']
     assert mf.normalize_selection(None) == mf.default_selection()
 
@@ -186,6 +186,99 @@ def test_settings_record():
     assert rec['files'] == ['a.mpt', 'b.mpt'] and rec['rows'] == 3
     assert rec['metrics']['preset'] == 'Default'
     assert mf.sidecar_path(r'C:\x\run.csv') == r'C:\x\run.settings.json'
+
+
+def kinked_cycle(noise=0.0, n=1201):
+    """Forward 1.0 -> 1.6 V and back. Baseline I = 0.02*(E-1); from 1.40 V on
+    the forward sweep the current rises with an extra 2 mA/V. Every onset
+    definition has a known answer on this curve."""
+    half = n // 2
+    E = np.concatenate([np.linspace(1.0, 1.6, half), np.linspace(1.6, 1.0, n - half)])
+    I = 0.02 * (E - 1.0)
+    fwd = np.arange(n) < half
+    I = I + np.where(fwd, 2.0 * np.clip(E - 1.40, 0, None), 0.0)
+    if noise:
+        I = I + noise * np.where(np.arange(n) % 2 == 0, 1.0, -1.0)
+    return mf.Curve(E=E, I=I, t=np.arange(n) * 0.1)
+
+
+def _variant(key, **params):
+    v = next(v for v in mf.ONSET.variants if v.key == key)
+    return mf.Variant(v.key, v.label, params={**v.params, **params}, param_spec=v.param_spec)
+
+
+def _onset(curve, key, **params):
+    ctx = mf.CycleContext(file='k.mpt', cycle=1, curves={'raw': curve, 'corr': None},
+                          an_window=(1.35, 1.50), onset_min_run=1)
+    return mf.ONSET.compute(ctx, _variant(key, **params), 'raw')
+
+
+def test_onset_absolute_threshold():
+    r = _onset(kinked_cycle(), 'abs', thresholds_mA=[0.1, 0.5])
+    # 0.02*0.4 + 2.02*(E-1.4) = 0.1  ->  E = 1.4 + 0.092/2.02
+    assert abs(r['onset_abs0p1mA_raw'] - (1.4 + 0.092 / 2.02)) < 1e-6
+    assert np.isnan(r['onset_abs0p5mA_raw'])          # 0.5 mA is not reached by 1.50 V
+
+
+def test_onset_tangent():
+    # every tangent to the straight rise meets the baseline at the kink
+    assert abs(_onset(kinked_cycle(), 'tangent')['onset_tangent_raw'] - 1.40) < 2e-3
+
+
+def test_onset_derivative_max():
+    # tanh step centred at 1.42 V, width w: dI/dE peaks at the centre and
+    # d2I/dE2 at centre - w*atanh(1/sqrt(3)) = centre - 0.658 w
+    n, w = 2001, 0.01
+    half = n // 2
+    E = np.concatenate([np.linspace(1.0, 1.6, half), np.linspace(1.6, 1.0, n - half)])
+    I = 0.5 * (1 + np.tanh((E - 1.42) / w))
+    r = _onset(mf.Curve(E=E, I=I, t=np.arange(n) * 0.1), 'dmax')
+    assert abs(r['onset_dImax_raw'] - 1.42) < 1e-3
+    assert abs(r['onset_d2Imax_raw'] - (1.42 - w * np.arctanh(1 / np.sqrt(3)))) < 1e-3
+
+
+def test_onset_above_baseline():
+    r = _onset(kinked_cycle(noise=0.001), 'baseline', n_sigmas=[5])
+    # sigma ~ 0.001 mA, so 5 sigma is reached 0.005/2 V above the kink (+/- noise)
+    assert 1.40 < r['onset_base5sd_raw'] < 1.41
+
+
+def test_cycle_starting_mid_range():
+    # Same curve, but the cycle starts at 1.25 V on the way up: up to 1.6,
+    # down to 1.0, back up to 1.25. The baseline window 1.00-1.10 is only on
+    # the rising piece at the end; the results must not change.
+    c = kinked_cycle()
+    s = int(np.argmin(np.abs(c.E[:600] - 1.25)))
+    rolled = mf.Curve(E=np.roll(c.E, -s), I=np.roll(c.I, -s), t=c.t)
+    for key in ('tangent', 'abs'):
+        a, b = _onset(c, key), _onset(rolled, key)
+        assert a.keys() == b.keys()
+        assert all(abs(a[k] - b[k]) < 1e-9 for k in a), key
+    assert np.isfinite(_onset(rolled, 'tangent')['onset_tangent_raw'])
+
+
+def test_onset_before_window_is_empty():
+    # the window starts above the onset: the current is already over the
+    # threshold at its first point, so the onset is unknown, not the edge
+    r = _onset(kinked_cycle(), 'abs', thresholds_mA=[0.05], window=[1.45, 1.55])
+    assert np.isnan(r['onset_abs0p05mA_raw'])
+
+
+def test_new_onset_types_are_off_in_default():
+    assert mf.selection_columns(mf.builtin_preset('Default')) == LEGACY_COLUMNS
+    sel = mf.default_selection()
+    for k in ('abs', 'baseline', 'tangent', 'dmax'):
+        sel['families']['onset']['variants'][k]['on'] = True
+    cols = mf.selection_columns(sel)
+    new = [c for c in cols if c not in LEGACY_COLUMNS]
+    assert new == ['onset_abs0p05mA_raw', 'onset_abs0p1mA_raw', 'onset_abs0p2mA_raw',
+                   'onset_abs0p05mA_corr', 'onset_abs0p1mA_corr', 'onset_abs0p2mA_corr',
+                   'onset_base3sd_raw', 'onset_base5sd_raw', 'onset_base10sd_raw',
+                   'onset_base3sd_corr', 'onset_base5sd_corr', 'onset_base10sd_corr',
+                   'onset_tangent_raw', 'onset_tangent_corr',
+                   'onset_dImax_raw', 'onset_d2Imax_raw', 'onset_dImax_corr', 'onset_d2Imax_corr']
+    row = mf.analyze_cycle(make_ctx(), mf.build_families(sel))
+    assert list(row) == cols
 
 
 if __name__ == '__main__':

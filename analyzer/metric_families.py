@@ -350,6 +350,137 @@ def onset_k_sigma(E, I, e_low, e_high, ks=(2, 3, 4, 5, 8, 12, 15, 20),
     return out
 
 
+# ---- More onset definitions (step 3) ----
+#
+# All of them work on the rising branch only (lowest to highest potential),
+# inside an onset window, with the points sorted by E. A threshold onset is
+# the first potential where the condition holds for `min_run` points in a
+# row, interpolated linearly between the last point below and the first
+# point above. If the condition already holds at the first point of the
+# window, the onset lies before the window and the result is empty (NaN)
+# rather than the window edge.
+
+def forward_indices(E):
+    """Time indices of the rising branch: from the lowest potential to the
+    highest. A cycle that starts in the middle of the range (e.g. at 1.25 V:
+    up to 1.6, down to 1.0, back up to 1.25) has its rising branch in two
+    pieces, the end and the start of the cycle; both are included."""
+    n = len(E)
+    k, j = int(np.nanargmax(E)), int(np.nanargmin(E))
+    if j <= k:
+        return np.arange(j, k + 1)
+    return np.concatenate([np.arange(j, n), np.arange(0, k + 1)])
+
+
+def forward_window(E, I, lo, hi):
+    """Rising-branch points with lo <= E <= hi, finite, sorted by E."""
+    E = np.asarray(E, dtype=float)
+    I = np.asarray(I, dtype=float)
+    if E.size == 0 or not np.any(np.isfinite(E)):
+        return E[:0], I[:0]
+    idx = forward_indices(E)
+    E, I = E[idx], I[idx]
+    m = (E >= lo) & (E <= hi) & np.isfinite(E) & np.isfinite(I)
+    E, I = E[m], I[m]
+    o = np.argsort(E, kind='stable')
+    return E[o], I[o]
+
+
+def first_sustained_crossing(E, y, thr, min_run=1):
+    """E where y first rises to >= thr and stays there for min_run points,
+    interpolated between the point before and the first point of the run.
+    NaN if never, or if y is already >= thr at the first point."""
+    above = np.asarray(y) >= thr
+    min_run = max(1, int(min_run))
+    run = 0
+    for i, a in enumerate(above):
+        run = run + 1 if a else 0
+        if run >= min_run:
+            j = i - min_run + 1          # first point of the run
+            if j == 0:
+                return np.nan
+            y0, y1 = float(y[j - 1]), float(y[j])
+            if y1 == y0:
+                return float(E[j])
+            f = (thr - y0) / (y1 - y0)
+            return float(E[j - 1] + f * (E[j] - E[j - 1]))
+    return np.nan
+
+
+def fit_baseline(E, I, lo, hi):
+    """Straight line I = a*E + b through the forward-sweep points in [lo, hi].
+    Returns (a, b, sigma of the residuals, n points), or NaNs if < 5 points."""
+    Ew, Iw = forward_window(E, I, lo, hi)
+    if Ew.size < 5 or np.ptp(Ew) <= 0:
+        return np.nan, np.nan, np.nan, int(Ew.size)
+    a, b = np.polyfit(Ew, Iw, 1)
+    res = Iw - (a * Ew + b)
+    sd = float(np.std(res, ddof=2)) if Ew.size > 2 else np.nan
+    return float(a), float(b), sd, int(Ew.size)
+
+
+def onset_absolute(E, I, lo, hi, thresholds_mA, min_run=1):
+    """{threshold: first E where I >= threshold (mA)} on the forward sweep."""
+    Ew, Iw = forward_window(E, I, lo, hi)
+    out = {}
+    for thr in thresholds_mA:
+        out[thr] = (first_sustained_crossing(Ew, Iw, float(thr), min_run)
+                    if Ew.size >= 3 else np.nan)
+    return out
+
+
+def onset_above_baseline(E, I, lo, hi, baseline, n_sigmas, min_run=1):
+    """{n: first E where I - baseline > n * sigma}. `baseline` = (a, b, sigma, n)
+    from fit_baseline."""
+    a, b, sd, _ = baseline
+    out = {n: np.nan for n in n_sigmas}
+    if not (np.isfinite(a) and np.isfinite(sd)) or sd <= 0:
+        return out
+    Ew, Iw = forward_window(E, I, lo, hi)
+    if Ew.size < 3:
+        return out
+    excess = Iw - (a * Ew + b)
+    for n in n_sigmas:
+        out[n] = first_sustained_crossing(Ew, excess, float(n) * sd, min_run)
+    return out
+
+
+def onset_tangent(E, I, lo, hi, baseline, smooth=None):
+    """Intersection of the baseline line with the tangent at the steepest
+    point (max dI/dE) of the forward sweep inside [lo, hi]. NaN when the
+    tangent is not steeper than the baseline, or the intersection is not
+    below the steepest point."""
+    a, b, _, _ = baseline
+    if not (np.isfinite(a) and np.isfinite(b)):
+        return np.nan
+    Ew, Iw = forward_window(E, I, lo, hi)
+    if Ew.size < 5:
+        return np.nan
+    Is = smooth(Iw) if smooth is not None else Iw
+    d1 = safe_gradient(Is, Ew)
+    if not np.any(np.isfinite(d1)):
+        return np.nan
+    k = int(np.nanargmax(d1))
+    s, Es, Ys = float(d1[k]), float(Ew[k]), float(Is[k])
+    if not s > a:
+        return np.nan
+    Ex = (Ys - s * Es - b) / (a - s)
+    return float(Ex) if np.isfinite(Ex) and Ex <= Es else np.nan
+
+
+def onset_derivative_max(E, I, lo, hi, smooth=None):
+    """(E of max dI/dE, E of max d2I/dE2) on the forward sweep inside [lo, hi]."""
+    Ew, Iw = forward_window(E, I, lo, hi)
+    if Ew.size < 5:
+        return np.nan, np.nan
+    Is = smooth(Iw) if smooth is not None else Iw
+    d1 = safe_gradient(Is, Ew)
+    d2 = safe_gradient(d1, Ew)
+    e1 = float(Ew[int(np.nanargmax(d1))]) if np.any(np.isfinite(d1)) else np.nan
+    e2 = float(Ew[int(np.nanargmax(d2))]) if np.any(np.isfinite(d2)) else np.nan
+    return e1, e2
+
+
 # ===================== Cycle context =====================
 
 @dataclass
@@ -401,6 +532,7 @@ class ParamSpec:
     """One user setting of a variant, as the Metrics panel edits it.
 
     kind: 'numbers' (list of floats), 'range' (two floats, low < high),
+          'range_auto' (a range, or empty = the program's own window),
           'int_auto' (whole number >= 1, or empty = the program's setting).
     lo / hi: allowed bounds for every number (exclusive), or None.
     """
@@ -487,18 +619,67 @@ CHARGE = MetricFamily(
 
 
 # ---- Onset ----
+#
+# Existing types (percentile, ksigma) keep their legacy column names
+# (onset_raw_E_p10, onset_raw_E_k5). The new types use the spec's pattern
+# onset_<setting>_<curve> (onset_abs0p1mA_raw, onset_base5sd_raw,
+# onset_tangent_raw, onset_dImax_raw) and are off in the Default preset, so
+# Default keeps exporting exactly the columns it always did.
+#
+# Every onset variant has its own window setting; empty = the anodic window
+# of the main window. A separate catalysis window (e.g. 1.45-1.60 V) gives
+# the onset of OER/UOR instead of the onset of the redox peak.
+
+BASELINE_WINDOW = [1.00, 1.10]   # below the redox peaks; same default as the capacitive window
+
+_WINDOW_SPEC = ParamSpec(
+    'Onset window (V vs RHE)', 'range_auto',
+    help='Low, high. Empty = the anodic window of the main window.')
+_BASELINE_SPEC = ParamSpec(
+    'Baseline window (V vs RHE)', 'range',
+    help='Straight line fitted to the forward sweep here, below the redox peak.')
+_MIN_RUN_SPEC = ParamSpec(
+    'Points in a row', 'int_auto',
+    help='How many consecutive points must stay above the threshold. '
+         'Empty = the program setting (Onset min run).')
+
+
+def _onset_window(ctx, v):
+    w = v.params.get('window')
+    return tuple(w) if w else tuple(ctx.an_window)
+
+
+def _min_run(ctx, v):
+    return v.params.get('min_run') or ctx.onset_min_run
+
+
+def _baseline(ctx, curve, window):
+    key = ('baseline', curve, tuple(window))
+    if key not in ctx.cache:
+        c = ctx.curve(curve)
+        ctx.cache[key] = fit_baseline(c.E, c.I, *window)
+    return ctx.cache[key]
+
 
 def _onset_columns(v, curve):
     if v.key == 'percentile':
         return [f'onset_{curve}_E_p{_ekey(p)}' for p in v.params['percentiles']]
     if v.key == 'ksigma':
         return [f'onset_{curve}_E_k{_ekey(k)}' for k in v.params['ks']]
+    if v.key == 'abs':
+        return [f'onset_abs{_ekey(x)}mA_{curve}' for x in v.params['thresholds_mA']]
+    if v.key == 'baseline':
+        return [f'onset_base{_ekey(n)}sd_{curve}' for n in v.params['n_sigmas']]
+    if v.key == 'tangent':
+        return [f'onset_tangent_{curve}']
+    if v.key == 'dmax':
+        return [f'onset_dImax_{curve}', f'onset_d2Imax_{curve}']
     raise KeyError(v.key)
 
 
 def _onset_compute(ctx, v, curve):
     c = ctx.curve(curve)
-    lo, hi = ctx.an_window
+    lo, hi = _onset_window(ctx, v)
     if v.key == 'percentile':
         ps = tuple(v.params['percentiles'])
         res = onset_percentiles(c.E, c.I, lo, hi, percentiles=ps)
@@ -506,38 +687,88 @@ def _onset_compute(ctx, v, curve):
                 for p in ps}
     if v.key == 'ksigma':
         ks = tuple(v.params['ks'])
-        min_run = v.params.get('min_run') or ctx.onset_min_run
         res = onset_k_sigma(c.E, c.I, lo, hi, ks=ks, forward_only=True,
-                            min_run=min_run, smooth=ctx.smooth_derivatives)
+                            min_run=_min_run(ctx, v), smooth=ctx.smooth_derivatives)
         return {f'onset_{curve}_E_k{_ekey(k)}': res.get(f'onset_E_k{_ekey(k)}', np.nan)
                 for k in ks}
+    if v.key == 'abs':
+        xs = v.params['thresholds_mA']
+        res = onset_absolute(c.E, c.I, lo, hi, xs, min_run=_min_run(ctx, v))
+        return {f'onset_abs{_ekey(x)}mA_{curve}': res[x] for x in xs}
+    if v.key == 'baseline':
+        ns = v.params['n_sigmas']
+        base = _baseline(ctx, curve, v.params['baseline_window'])
+        res = onset_above_baseline(c.E, c.I, lo, hi, base, ns, min_run=_min_run(ctx, v))
+        return {f'onset_base{_ekey(n)}sd_{curve}': res[n] for n in ns}
+    if v.key == 'tangent':
+        base = _baseline(ctx, curve, v.params['baseline_window'])
+        return {f'onset_tangent_{curve}':
+                onset_tangent(c.E, c.I, lo, hi, base, smooth=ctx.smooth_derivatives)}
+    if v.key == 'dmax':
+        e1, e2 = onset_derivative_max(c.E, c.I, lo, hi, smooth=ctx.smooth_derivatives)
+        return {f'onset_dImax_{curve}': e1, f'onset_d2Imax_{curve}': e2}
     raise KeyError(v.key)
 
 
 ONSET = MetricFamily(
     key='onset', label='Onset potential',
-    description='Onset of the anodic peak on the forward scan, inside the anodic window: '
-                'by a percentile of the current range, or by the integral of positive '
-                'curvature rising k standard deviations above its baseline.',
+    description='Where the anodic current starts to rise on the forward scan, inside the '
+                'onset window (by default the anodic window). Several definitions; each gives '
+                'its own columns, so they can be compared.',
     curves=('raw', 'corr'),
     variants=[
         Variant('percentile', 'Percentile of I range',
-                params={'percentiles': [5, 10, 15, 25]},
-                param_spec={'percentiles': ParamSpec(
-                    'Percentiles (%)', 'numbers', lo=0, hi=100,
-                    help='Onset = first E where I >= I_min + p% of (I_max - I_min) '
-                         'inside the anodic window. One column per value.')}),
+                params={'percentiles': [5, 10, 15, 25], 'window': None},
+                param_spec={
+                    'percentiles': ParamSpec(
+                        'Percentiles (%)', 'numbers', lo=0, hi=100,
+                        help='Onset = first E where I >= I_min + p% of (I_max - I_min) '
+                             'inside the window. One column per value.'),
+                    'window': _WINDOW_SPEC}),
         Variant('ksigma', 'Curvature k*sigma',
-                params={'ks': [2, 3, 4, 5, 8, 12, 15, 20], 'min_run': None},
+                params={'ks': [2, 3, 4, 5, 8, 12, 15, 20], 'min_run': None, 'window': None},
                 param_spec={
                     'ks': ParamSpec(
                         'k values', 'numbers', lo=0,
                         help='Onset = first E where the integral of positive d2I/dE2 '
                              'stays above baseline mean + k*std. One column per value.'),
-                    'min_run': ParamSpec(
-                        'Points in a row', 'int_auto',
-                        help='How many consecutive points must stay above the threshold. '
-                             'Empty = the program setting (Onset min run).')}),
+                    'min_run': _MIN_RUN_SPEC,
+                    'window': _WINDOW_SPEC}),
+        Variant('abs', 'Absolute current threshold', default_on=False,
+                params={'thresholds_mA': [0.05, 0.1, 0.2], 'min_run': None, 'window': None},
+                param_spec={
+                    'thresholds_mA': ParamSpec(
+                        'Thresholds (mA)', 'numbers',
+                        help='Onset = first E where I reaches the set current. Simple and '
+                             'directly comparable between samples. One column per value.'),
+                    'min_run': _MIN_RUN_SPEC,
+                    'window': _WINDOW_SPEC}),
+        Variant('baseline', 'Threshold above baseline', default_on=False,
+                params={'n_sigmas': [3, 5, 10], 'baseline_window': list(BASELINE_WINDOW),
+                        'min_run': None, 'window': None},
+                param_spec={
+                    'n_sigmas': ParamSpec(
+                        'n (times sigma)', 'numbers', lo=0,
+                        help='Onset = first E where I minus the baseline line exceeds n times '
+                             'the scatter of the baseline points. One column per value.'),
+                    'baseline_window': _BASELINE_SPEC,
+                    'min_run': _MIN_RUN_SPEC,
+                    'window': _WINDOW_SPEC}),
+        Variant('tangent', 'Tangent intersection', default_on=False,
+                params={'baseline_window': list(BASELINE_WINDOW), 'window': None},
+                param_spec={
+                    'baseline_window': _BASELINE_SPEC,
+                    'window': ParamSpec(
+                        'Onset window (V vs RHE)', 'range_auto',
+                        help='The tangent is taken at the steepest point (max dI/dE) in this '
+                             'window; the onset is where it meets the baseline line. '
+                             'Empty = the anodic window.')}),
+        Variant('dmax', 'Derivative maximum', default_on=False,
+                params={'window': None},
+                param_spec={'window': ParamSpec(
+                    'Onset window (V vs RHE)', 'range_auto',
+                    help='E of the largest dI/dE (steepest rise) and of the largest d2I/dE2 '
+                         '(sharpest bend) in this window. Empty = the anodic window.')}),
     ],
     compute=_onset_compute, columns=_onset_columns)
 
@@ -612,8 +843,9 @@ def _iter_units(families):
 
 
 def all_columns(families=None):
-    """Export columns, in order: id columns, then every family's columns."""
-    families = METRIC_FAMILIES if families is None else families
+    """Export columns, in order: id columns, then every family's columns.
+    families=None means the Default preset."""
+    families = build_families(default_selection()) if families is None else families
     cols = list(ID_COLUMNS)
     for fam, v, curve in _iter_units(families):
         cols += fam.columns(v, curve)
@@ -621,13 +853,13 @@ def all_columns(families=None):
 
 
 def analyze_cycle(ctx, families=None):
-    """One row {column: value} for the cycle in `ctx`.
+    """One row {column: value} for the cycle in `ctx` (families=None: Default preset).
 
     A curve that is missing (corr when the OER correction is not valid) gives
     empty values. A family that fails gives empty values for its columns and
     a line in ctx.errors, so one bad family never loses the rest of the row.
     """
-    families = METRIC_FAMILIES if families is None else families
+    families = build_families(default_selection()) if families is None else families
     row = {'file': ctx.file, 'cycle': int(ctx.cycle)}
     for fam, v, curve in _iter_units(families):
         cols = fam.columns(v, curve)
@@ -758,7 +990,9 @@ def builtin_preset(name):
 def format_param(spec, value):
     if spec.kind == 'numbers':
         return ', '.join(f"{float(x):g}" for x in value)
-    if spec.kind == 'range':
+    if spec.kind in ('range', 'range_auto'):
+        if not value:
+            return ''
         return f"{float(value[0]):g}, {float(value[1]):g}"
     if spec.kind == 'int_auto':
         return '' if value in (None, '') else str(int(value))
@@ -794,7 +1028,9 @@ def parse_param(spec, text):
             raise ValueError("value given twice: " + ", ".join(dup))
         # whole numbers stay ints, so a stored preset reads naturally
         return [int(x) if float(x).is_integer() else x for x in vals]
-    if spec.kind == 'range':
+    if spec.kind == 'range_auto' and text == '':
+        return None
+    if spec.kind in ('range', 'range_auto'):
         vals = _numbers(text)
         if len(vals) != 2 or not vals[0] < vals[1]:
             raise ValueError("give two values, low then high")

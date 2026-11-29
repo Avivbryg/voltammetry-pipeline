@@ -3272,6 +3272,40 @@ PARAM_HELP = [
      "השנייה d²I/dE². 20 % הנקודות הראשונות משמשות כקו בסיס (ממוצע וסטיית תקן). ה-onset "
      "הוא הפוטנציאל הראשון שבו האינטגרל נשאר מעל ממוצע + k × סטיית תקן במשך 'min_run' "
      "נקודות ברצף (תפריט ⋮). k גבוה יותר = נדרשת עלייה בולטת יותר."),
+    ('', "More onset definitions can be switched on under Metrics… (off in the Default "
+         "preset). They all use the rising branch of the sweep inside the onset window "
+         "(by default the anodic window; each definition can have its own, e.g. a "
+         "catalysis window above the redox peak). If the condition already holds at the "
+         "first point of the window, the onset lies before the window and the cell is "
+         "blank.",
+     "הגדרות onset נוספות אפשר להדליק ב-Metrics… (כבויות ב-preset ‏Default). כולן "
+     "משתמשות בענף העולה של הסריקה בתוך חלון ה-onset (כברירת מחדל החלון האנודי; לכל "
+     "הגדרה אפשר לקבוע חלון משלה, למשל חלון קטליזה מעל פיק החמצון-חיזור). אם התנאי "
+     "מתקיים כבר בנקודה הראשונה של החלון, ה-onset נמצא לפני החלון והתא נשאר ריק."),
+    ('onset_abs<I>mA_raw  (e.g. onset_abs0p1mA_raw)',
+     "The first potential where the current reaches a set value (0.1 mA = 0p1mA). "
+     "Simple and directly comparable between samples.",
+     "הפוטנציאל הראשון שבו הזרם מגיע לערך קבוע (0.1 mA = 0p1mA). פשוט, וניתן להשוואה "
+     "ישירה בין דגימות."),
+    ('onset_base<n>sd_raw  (e.g. onset_base5sd_raw)',
+     "A straight line is fitted to the rising branch in the baseline window (default "
+     "1.00-1.10 V, below the redox peak). The onset is the first potential where the "
+     "current exceeds that line by n times the scatter (std) of the baseline points.",
+     "מתאימים קו ישר לענף העולה בחלון קו הבסיס (ברירת מחדל 1.00-1.10 V, מתחת לפיק). "
+     "ה-onset הוא הפוטנציאל הראשון שבו הזרם עולה על הקו ב-n פעמים הפיזור (סטיית התקן) "
+     "של נקודות קו הבסיס."),
+    ('onset_tangent_raw',
+     "The tangent at the steepest point of the rise (largest dI/dE) is extended down to "
+     "the baseline line; the onset is where they meet. The textbook construction.",
+     "ממשיכים את המשיק בנקודה התלולה ביותר של העלייה (dI/dE הגדול ביותר) עד קו הבסיס; "
+     "ה-onset הוא נקודת המפגש. הבנייה הקלאסית מספרי הלימוד."),
+    ('onset_dImax_raw, onset_d2Imax_raw',
+     "The potential of the largest dI/dE (steepest rise, the inflection of the peak "
+     "edge) and of the largest d²I/dE² (sharpest bend, where the rise starts). Uses the "
+     "derivative smoothing.",
+     "הפוטנציאל של dI/dE הגדול ביותר (העלייה התלולה ביותר, נקודת הפיתול של שפת הפיק) "
+     "ושל d²I/dE² הגדול ביותר (הכיפוף החד ביותר, היכן שהעלייה מתחילה). משתמש בהחלקת "
+     "הנגזרות."),
 
     ('section', "Currents at fixed potentials", "זרמים בפוטנציאלים קבועים"),
     ('raw_I_fwd_<E>, raw_I_bwd_<E>, raw_I_for_back_<E>',
@@ -3309,96 +3343,218 @@ class MetricsDialog(tk.Toplevel):
     """Choose which metric families and variants are computed and exported,
     with their settings, and keep the choice as a named preset.
 
+    Left: every family with an on/off box and the number of columns it will
+    export (grey = off, ⚠ = a setting needs fixing). Right: the selected
+    family only - what it measures, which curves, its variants as cards with
+    their settings, and the exact column names it will write.
+
     The form is built from metric_families.METRIC_FAMILIES, so a new family
     appears here without changes to this class. Nothing changes in the
     program until Apply.
     """
 
     GREY = '#666666'
+    OFF = '#9a9a9a'
+    ERR = '#b00020'
+    OK = '#0a7d33'
+    ERR_BG = '#ffe3e3'
+    CURVE_TEXT = {'raw': 'raw (measured current)',
+                  'corr': 'corr (after OER background subtraction)'}
 
     def __init__(self, app):
         super().__init__(app.root)
         self.app = app
         self.title("Metrics")
-        self.geometry("720x640")
+        self.geometry("980x640")
+        self.minsize(720, 460)
         self.transient(app.root)
         self.preset_name = app.metric_preset
-        self.vars = {}      # (family, 'on') / (family, 'curve', c) / (family, variant, 'on') -> BooleanVar
-        self.params = {}    # (family, variant, name) -> StringVar
-        self.rows = {}      # family -> [widgets disabled while the family is off]
+        self.vars = {}       # (fam, 'on') / (fam, 'curve', c) / (fam, variant, 'on') -> BooleanVar
+        self.params = {}     # (fam, variant, name) -> StringVar
+        self.entries = {}    # (fam, variant, name) -> Entry
+        self.cards = {}      # (fam, variant) -> (LabelFrame, [widgets])
+        self.fam_widgets = {}  # fam -> widgets disabled while the family is off
+        self.pages = {}      # fam -> right-hand frame
+        self.col_text = {}   # fam -> Text with the column names
+        self.current = None
+        self._filling = False
 
-        top = tk.Frame(self); top.pack(fill='x', padx=10, pady=(10, 4))
+        self._build_top()
+        self._build_body()
+        self._build_bottom()
+        self._fill(app.metric_selection)
+        self._show(mf.METRIC_FAMILIES[0].key)
+        self.grab_set()
+
+    # ---------------- layout ----------------
+    def _build_top(self):
+        top = tk.Frame(self); top.pack(fill='x', padx=10, pady=(10, 6))
         tk.Label(top, text="Preset:").pack(side='left')
         self.preset_var = tk.StringVar(value=self.preset_name)
-        self.preset_box = ttk.Combobox(top, textvariable=self.preset_var, state='readonly', width=22,
-                                       values=app.metric_preset_names())
+        self.preset_box = ttk.Combobox(top, textvariable=self.preset_var, state='readonly',
+                                       width=22, values=self.app.metric_preset_names())
         self.preset_box.pack(side='left', padx=(4, 8))
         self.preset_box.bind('<<ComboboxSelected>>', self._on_preset)
         tk.Button(top, text="Save as preset…", command=self._save_preset).pack(side='left')
         self.btn_delete = tk.Button(top, text="Delete preset", command=self._delete_preset)
         self.btn_delete.pack(side='left', padx=(4, 0))
+        self.total_label = tk.Label(top, text="", font=('TkDefaultFont', 10, 'bold'))
+        self.total_label.pack(side='right')
 
-        tk.Label(self, text="Tick what to compute. Values are lists separated by commas. "
-                            "The peak windows, pH and smoothing stay in the main window.",
-                 fg=self.GREY, anchor='w', justify='left', wraplength=680).pack(fill='x', padx=10)
+    def _build_body(self):
+        body = tk.PanedWindow(self, orient='horizontal', sashwidth=5, sashrelief='raised')
+        body.pack(fill='both', expand=True, padx=10)
 
-        body = tk.Frame(self, relief='groove', borderwidth=1)
-        body.pack(fill='both', expand=True, padx=10, pady=6)
-        inner = make_scrollable(body)
+        # Left: families
+        left = tk.Frame(body)
+        body.add(left, minsize=260, width=330)
+        tk.Label(left, text="Families", font=('TkDefaultFont', 9, 'bold'),
+                 anchor='w').pack(fill='x')
+        ttk.Style(self).configure('Metrics.Treeview', rowheight=26)
+        self.tree = ttk.Treeview(left, show='tree', columns=('n',), selectmode='browse', height=12,
+                                 style='Metrics.Treeview')
+        self.tree.column('#0', width=260, stretch=True)
+        self.tree.column('n', width=40, anchor='e', stretch=False)
+        self.tree.tag_configure('off', foreground=self.OFF)
+        self.tree.tag_configure('err', foreground=self.ERR)
         for fam in mf.METRIC_FAMILIES:
-            self._build_family(inner, fam)
+            self.tree.insert('', 'end', iid=fam.key, text=fam.label)
+        self.tree.pack(fill='both', expand=True)
+        self.tree.bind('<<TreeviewSelect>>', lambda e: self._show(self.tree.focus() or None))
+        self.tree.bind('<Button-1>', self._on_tree_click, add='+')
+        self.tree.bind('<space>', lambda e: self._toggle_family(self.tree.focus()))
+        hint = tk.Label(left, text="Click the box to switch a family on or off. "
+                                  "The number is how many columns it will export.",
+                        fg=self.GREY, justify='left', anchor='w')
+        hint.pack(fill='x', pady=(4, 0))
+        self._wrap(hint, left)
 
-        bottom = tk.Frame(self); bottom.pack(fill='x', padx=10, pady=(0, 10))
-        self.status = tk.Label(bottom, text="", anchor='w')
+        # Right: one page per family, the selected one is shown
+        self.right = tk.Frame(body, relief='groove', borderwidth=1)
+        body.add(self.right, minsize=380)
+        for fam in mf.METRIC_FAMILIES:
+            self.pages[fam.key] = self._build_page(self.right, fam)
+
+    def _build_page(self, parent, fam):
+        page = tk.Frame(parent)
+        inner = make_scrollable(page)
+        pad = dict(padx=12)
+
+        head = tk.Frame(inner); head.pack(fill='x', pady=(10, 2), **pad)
+        tk.Label(head, text=fam.label, font=('TkDefaultFont', 13, 'bold')).pack(side='left')
+        on = self.vars[(fam.key, 'on')] = tk.BooleanVar(value=True)
+        tk.Checkbutton(head, text="Compute this family", variable=on,
+                       command=self._changed).pack(side='right')
+        desc = tk.Label(inner, text=fam.description, fg=self.GREY, justify='left', anchor='w')
+        desc.pack(fill='x', **pad)
+        self._wrap(desc, inner)
+
+        widgets = []
+        crow = tk.Frame(inner); crow.pack(fill='x', pady=(8, 4), **pad)
+        tk.Label(crow, text="Curves", font=('TkDefaultFont', 9, 'bold'), anchor='w').pack(fill='x')
+        for c in fam.curves:
+            v = self.vars[(fam.key, 'curve', c)] = tk.BooleanVar(value=True)
+            cb = tk.Checkbutton(crow, text=self.CURVE_TEXT.get(c, c), variable=v,
+                                command=self._changed, anchor='w')
+            cb.pack(fill='x', padx=(8, 0))
+            if len(fam.curves) == 1:
+                cb.config(state='disabled')   # the only curve: nothing to choose
+            else:
+                widgets.append(cb)
+
+        tk.Label(inner, text="Variants", font=('TkDefaultFont', 9, 'bold'),
+                 anchor='w').pack(fill='x', pady=(6, 0), **pad)
+        for var in fam.variants:
+            widgets += self._build_card(inner, fam, var)
+        self.fam_widgets[fam.key] = widgets
+
+        cols = tk.Frame(inner); cols.pack(fill='x', pady=(10, 12), **pad)
+        self.col_title = getattr(self, 'col_title', {})
+        self.col_title[fam.key] = tk.Label(cols, text="Columns", font=('TkDefaultFont', 9, 'bold'),
+                                           anchor='w')
+        self.col_title[fam.key].pack(fill='x')
+        t = tk.Text(cols, height=4, wrap='word', font=('Consolas', 9), relief='flat',
+                    bg='#f4f4f4', padx=6, pady=4)
+        t.pack(fill='x')
+        t.config(state='disabled')
+        self.col_text[fam.key] = t
+        return page
+
+    def _build_card(self, parent, fam, var):
+        vv = self.vars[(fam.key, var.key, 'on')] = tk.BooleanVar(value=True)
+        cb = tk.Checkbutton(parent, text=var.label, variable=vv, command=self._changed,
+                            font=('TkDefaultFont', 9, 'bold'), anchor='w')
+        if not var.param_spec:
+            # nothing to set: a plain checkbox, no card
+            cb.pack(fill='x', padx=(16, 12), pady=(2, 0))
+            self.cards[(fam.key, var.key)] = (None, cb, [])
+            return [cb]
+        card = tk.LabelFrame(parent, labelwidget=cb, padx=8, pady=4)
+        card.pack(fill='x', padx=12, pady=(4, 2))
+        inner_widgets = []
+        for name, spec in var.param_spec.items():
+            row = tk.Frame(card); row.pack(fill='x', pady=(2, 0))
+            lab = tk.Label(row, text=spec.label + ":", anchor='w')
+            lab.pack(side='left')
+            sv = self.params[(fam.key, var.key, name)] = tk.StringVar()
+            ent = tk.Entry(row, textvariable=sv, width=28 if spec.kind == 'numbers' else 12)
+            if spec.kind == 'numbers':   # lists can be long: use the whole card width
+                ent.pack(side='left', padx=(6, 0), fill='x', expand=True)
+            else:
+                ent.pack(side='left', padx=(6, 0))
+            sv.trace_add('write', lambda *_: self._changed())
+            self.entries[(fam.key, var.key, name)] = ent
+            inner_widgets += [lab, ent]
+            if spec.help:
+                h = tk.Label(card, text=spec.help, fg=self.GREY, justify='left', anchor='w',
+                             font=('TkDefaultFont', 8))
+                h.pack(fill='x', padx=(4, 0))
+                self._wrap(h, card)
+                inner_widgets.append(h)
+        self.cards[(fam.key, var.key)] = (card, cb, inner_widgets)
+        return [cb] + inner_widgets
+
+    @staticmethod
+    def _wrap(label, container):
+        container.bind('<Configure>', lambda e, l=label: l.config(wraplength=max(200, e.width - 40)),
+                       add='+')
+
+    def _build_bottom(self):
+        bottom = tk.Frame(self); bottom.pack(fill='x', padx=10, pady=8)
+        self.status = tk.Label(bottom, text="", anchor='w', justify='left')
         self.status.pack(side='left', fill='x', expand=True)
         tk.Button(bottom, text="Cancel", width=9, command=self.destroy).pack(side='right')
         self.btn_apply = tk.Button(bottom, text="Apply", width=9, command=self._apply)
         self.btn_apply.pack(side='right', padx=(0, 6))
+        tk.Button(bottom, text="Undo changes", command=self._undo).pack(side='right', padx=(0, 12))
 
-        self._fill(app.metric_selection)
-        self.grab_set()
+    # ---------------- navigation ----------------
+    def _show(self, key):
+        if not key or key not in self.pages or key == self.current:
+            return
+        if self.current:
+            self.pages[self.current].pack_forget()
+        self.pages[key].pack(fill='both', expand=True)
+        self.current = key
+        if self.tree.focus() != key:
+            self.tree.selection_set(key)
+            self.tree.focus(key)
 
-    # ---- building ----
-    def _build_family(self, parent, fam):
-        box = tk.Frame(parent); box.pack(fill='x', padx=8, pady=(8, 2))
-        head = tk.Frame(box); head.pack(fill='x')
-        on = self.vars[(fam.key, 'on')] = tk.BooleanVar(value=True)
-        tk.Checkbutton(head, text=fam.label, variable=on, font=('TkDefaultFont', 10, 'bold'),
-                       command=self._changed).pack(side='left')
-        widgets = []
-        if len(fam.curves) > 1:
-            for c in reversed(fam.curves):
-                v = self.vars[(fam.key, 'curve', c)] = tk.BooleanVar(value=True)
-                cb = tk.Checkbutton(head, text=c, variable=v, command=self._changed)
-                cb.pack(side='right')
-                widgets.append(cb)
-            tk.Label(head, text="curves:", fg=self.GREY).pack(side='right')
-        else:
-            self.vars[(fam.key, 'curve', fam.curves[0])] = tk.BooleanVar(value=True)
-            tk.Label(head, text=f"curve: {fam.curves[0]}", fg=self.GREY).pack(side='right')
-        tk.Label(box, text=fam.description, fg=self.GREY, wraplength=640, justify='left',
-                 anchor='w').pack(fill='x', padx=(24, 0))
+    def _on_tree_click(self, event):
+        """A click on the box at the start of a row switches the family."""
+        iid = self.tree.identify_row(event.y)
+        if iid and self.tree.identify_column(event.x) == '#0':
+            bbox = self.tree.bbox(iid, '#0')
+            if bbox and event.x - bbox[0] < 26:
+                self._toggle_family(iid)
 
-        for var in fam.variants:
-            vrow = tk.Frame(box); vrow.pack(fill='x', padx=(24, 0), pady=(2, 0))
-            vv = self.vars[(fam.key, var.key, 'on')] = tk.BooleanVar(value=True)
-            cb = tk.Checkbutton(vrow, text=var.label, variable=vv, command=self._changed)
-            cb.pack(side='left')
-            widgets.append(cb)
-            for name, spec in var.param_spec.items():
-                prow = tk.Frame(box); prow.pack(fill='x', padx=(48, 0))
-                tk.Label(prow, text=spec.label + ":").pack(side='left')
-                sv = self.params[(fam.key, var.key, name)] = tk.StringVar()
-                ent = tk.Entry(prow, textvariable=sv, width=34 if spec.kind == 'numbers' else 12)
-                ent.pack(side='left', padx=(4, 0))
-                sv.trace_add('write', lambda *_: self._changed())
-                widgets.append(ent)
-                if spec.help:
-                    tk.Label(box, text=spec.help, fg=self.GREY, wraplength=600, justify='left',
-                             anchor='w').pack(fill='x', padx=(48, 0))
-        self.rows[fam.key] = widgets
+    def _toggle_family(self, key):
+        if key in self.pages:
+            v = self.vars[(key, 'on')]
+            v.set(not v.get())
+            self._changed()
 
-    # ---- form <-> selection ----
+    # ---------------- form <-> selection ----------------
     def _fill(self, sel):
         self._filling = True
         sel = mf.normalize_selection(sel)
@@ -3411,13 +3567,16 @@ class MetricsDialog(tk.Toplevel):
                 sv = s['variants'][var.key]
                 self.vars[(fam.key, var.key, 'on')].set(sv['on'])
                 for name, spec in var.param_spec.items():
-                    self.params[(fam.key, var.key, name)].set(mf.format_param(spec, sv['params'][name]))
+                    self.params[(fam.key, var.key, name)].set(
+                        mf.format_param(spec, sv['params'][name]))
         self._filling = False
         self._changed()
 
     def _read(self):
-        """(selection, None) from the form, or (None, error text)."""
+        """(selection, errors). errors: {(fam, variant, name) or (fam,): message}.
+        Settings of a family or variant that is off are not checked."""
         sel = mf.default_selection()
+        errors = {}
         for fam in mf.METRIC_FAMILIES:
             s = sel['families'][fam.key]
             s['on'] = self.vars[(fam.key, 'on')].get()
@@ -3426,38 +3585,75 @@ class MetricsDialog(tk.Toplevel):
                 sv = s['variants'][var.key]
                 sv['on'] = self.vars[(fam.key, var.key, 'on')].get()
                 for name, spec in var.param_spec.items():
-                    text = self.params[(fam.key, var.key, name)].get()
                     try:
-                        sv['params'][name] = mf.parse_param(spec, text)
+                        sv['params'][name] = mf.parse_param(
+                            spec, self.params[(fam.key, var.key, name)].get())
                     except ValueError as e:
                         if s['on'] and sv['on']:
-                            return None, f"{fam.label} - {spec.label}: {e}"
+                            errors[(fam.key, var.key, name)] = f"{fam.label} - {spec.label}: {e}"
             if s['on'] and not s['curves']:
-                return None, f"{fam.label}: tick at least one curve, or switch the family off"
-        return sel, None
+                errors[(fam.key,)] = f"{fam.label}: tick at least one curve, or switch the family off"
+        return sel, errors
 
     def _changed(self):
-        if getattr(self, '_filling', False):
+        if self._filling:
             return
+        sel, errors = self._read()
+        bad_fams = {k[0] for k in errors}
+
         for fam in mf.METRIC_FAMILIES:
-            state = 'normal' if self.vars[(fam.key, 'on')].get() else 'disabled'
-            for w in self.rows[fam.key]:
-                w.config(state=state)
+            fon = self.vars[(fam.key, 'on')].get()
+            for w in self.fam_widgets[fam.key]:
+                w.config(state='normal' if fon else 'disabled')
+            for var in fam.variants:
+                card, cb, inner = self.cards[(fam.key, var.key)]
+                von = fon and self.vars[(fam.key, var.key, 'on')].get()
+                for w in inner:
+                    w.config(state='normal' if von else 'disabled')
+                for name in var.param_spec:
+                    key = (fam.key, var.key, name)
+                    self.entries[key].config(bg=self.ERR_BG if key in errors else 'white')
+
+            # columns of this family alone
+            one = dict(sel)
+            one = {'families': {k: (v if k == fam.key else {**v, 'on': False})
+                                for k, v in sel['families'].items()}}
+            cols = mf.selection_columns(one)[len(mf.ID_COLUMNS):] if fam.key not in bad_fams else []
+            box = '☑' if fon else '☐'
+            mark = '⚠ ' if fam.key in bad_fams else ''
+            self.tree.item(fam.key, text=f"{box}  {mark}{fam.label}",
+                           values=(len(cols) if fon and fam.key not in bad_fams else '',),
+                           tags=('err',) if fam.key in bad_fams else (() if fon else ('off',)))
+            t = self.col_text[fam.key]
+            t.config(state='normal'); t.delete('1.0', 'end')
+            if fam.key in bad_fams:
+                t.insert('end', "Fix the highlighted setting to see the columns.")
+            elif not fon:
+                t.insert('end', "This family is off: it adds no columns.")
+            elif not cols:
+                t.insert('end', "No variant is on: this family adds no columns.")
+            else:
+                t.insert('end', ",  ".join(cols))
+            t.config(height=min(10, max(2, len(",  ".join(cols)) // 52 + 1)), state="disabled")
+            self.col_title[fam.key].config(text=f"Columns it will export ({len(cols) if fon else 0})")
+
         self.btn_delete.config(state='disabled' if self.preset_name in mf.BUILTIN_PRESETS
                                else 'normal')
-        sel, err = self._read()
-        if err:
-            self.status.config(text=err, fg='#b00020')
+        if errors:
+            first = next(iter(errors.values()))
+            more = f"   (+{len(errors) - 1} more)" if len(errors) > 1 else ''
+            self.status.config(text="⚠ " + first + more, fg=self.ERR)
+            self.total_label.config(text="", fg=self.ERR)
             self.btn_apply.config(state='disabled')
             return
         n = len(mf.selection_columns(sel)) - len(mf.ID_COLUMNS)
         ref = self.app.metric_preset_selection(self.preset_name)
-        mod = '' if ref is not None and mf.same_selection(ref, sel) else '  (modified)'
-        self.status.config(text=f"{n} columns will be exported  ·  preset {self.preset_name}{mod}",
-                           fg='#0a7d33' if n else '#b00020')
+        mod = ' (modified)' if ref is None or not mf.same_selection(ref, sel) else ''
+        self.status.config(text=f"Preset: {self.preset_name}{mod}", fg=self.GREY)
+        self.total_label.config(text=f"{n} columns in total", fg=self.OK if n else self.ERR)
         self.btn_apply.config(state='normal' if n else 'disabled')
 
-    # ---- presets ----
+    # ---------------- presets ----------------
     def _on_preset(self, _event=None):
         name = self.preset_var.get()
         sel = self.app.metric_preset_selection(name)
@@ -3466,10 +3662,16 @@ class MetricsDialog(tk.Toplevel):
         self.preset_name = name
         self._fill(sel)
 
+    def _undo(self):
+        """Back to the selection the program is using now."""
+        self.preset_name = self.app.metric_preset
+        self.preset_var.set(self.preset_name)
+        self._fill(self.app.metric_selection)
+
     def _save_preset(self):
-        sel, err = self._read()
-        if err:
-            messagebox.showerror("Metrics", err, parent=self)
+        sel, errors = self._read()
+        if errors:
+            messagebox.showerror("Metrics", next(iter(errors.values())), parent=self)
             return
         name = simpledialog.askstring("Save preset", "Name for this preset:", parent=self)
         name = (name or '').strip()
@@ -3501,9 +3703,9 @@ class MetricsDialog(tk.Toplevel):
         self._changed()
 
     def _apply(self):
-        sel, err = self._read()
-        if err:
-            messagebox.showerror("Metrics", err, parent=self)
+        sel, errors = self._read()
+        if errors:
+            messagebox.showerror("Metrics", next(iter(errors.values())), parent=self)
             return
         had_rows = self.app.set_metric_selection(sel, preset=self.preset_name)
         self.destroy()
