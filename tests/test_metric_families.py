@@ -449,6 +449,37 @@ def test_quality_off_gives_no_warnings():
     assert not [f for f in flags if f[0] == 'peak_edge']
 
 
+# ---- peaks: E1/2 and FWHM ----
+
+def _peaks_sel():
+    sel = mf.default_selection()
+    for v in ('Ehalf', 'fwhm'):
+        sel['families']['peaks']['variants'][v]['on'] = True
+    return sel
+
+
+def test_ehalf_and_fwhm_off_in_default():
+    assert mf.selection_columns(mf.builtin_preset('Default')) == LEGACY_COLUMNS
+    new = [c for c in mf.selection_columns(_peaks_sel()) if c not in LEGACY_COLUMNS]
+    assert new == ['Ehalf_raw', 'Ehalf_corr', 'FWHM_an_raw', 'FWHM_cath_raw',
+                   'FWHM_an_corr', 'FWHM_cath_corr']
+
+
+def test_ehalf_and_fwhm_gaussian():
+    flags, row = _flags(gaussian_cycle(), _peaks_sel())
+    assert abs(row['Ehalf_raw'] - (1.42 + 1.33) / 2) < 1e-3
+    fwhm = 2 * S_PK * np.sqrt(np.log(2))          # of exp(-(x/s)^2)
+    assert abs(row['FWHM_an_raw'] - fwhm) < 1e-4
+    assert abs(row['FWHM_cath_raw'] - fwhm) < 1e-4
+
+
+def test_fwhm_blank_when_peak_not_inside_window():
+    # the window ends before the right half of the anodic peak
+    _, row = _flags(gaussian_cycle(), _peaks_sel(), an_window=(1.35, 1.425))
+    assert np.isnan(row['FWHM_an_raw'])
+    assert np.isfinite(row['FWHM_cath_raw'])
+
+
 if __name__ == '__main__':
     tests = [f for n, f in sorted(globals().items()) if n.startswith('test_')]
     for f in tests:

@@ -691,7 +691,61 @@ class MetricFamily:
 
 # ---- Peaks ----
 
+def peak_fwhm(E, I, t_unused, branch, lo, hi, kind='anodic'):
+    """Full width at half maximum (V) of the peak on one branch inside
+    [lo, hi], after subtracting the straight line between the current at the
+    two window ends. Returns (fwhm, E of the peak top). NaN when the half
+    height is not reached on both sides inside the window (the peak is not
+    entirely inside it)."""
+    E = np.asarray(E, dtype=float)
+    I = np.asarray(I, dtype=float)
+    segs = branch_segments(E, branch, lo, hi)
+    idx = np.concatenate(segs) if segs else np.array([], dtype=int)
+    if idx.size < 5:
+        return np.nan, np.nan
+    o = np.argsort(E[idx], kind='stable')
+    Ew, Iw = E[idx][o], I[idx][o]
+    ok = np.isfinite(Ew) & np.isfinite(Iw)
+    Ew, Iw = Ew[ok], Iw[ok]
+    if Ew.size < 5 or not Ew[-1] > Ew[0]:
+        return np.nan, np.nan
+    # A window that cuts through the peak would tilt the baseline and still
+    # give a number. The peak counts as inside only if the current at both
+    # window ends is below half of the peak height (measured from the lowest
+    # point of the window, before any baseline).
+    r = (Iw - np.min(Iw)) if kind == 'anodic' else (np.max(Iw) - Iw)
+    r_top = np.max(r)
+    if not r_top > 0 or r[0] > r_top / 2 or r[-1] > r_top / 2:
+        return np.nan, np.nan
+    base = Iw[0] + (Iw[-1] - Iw[0]) * (Ew - Ew[0]) / (Ew[-1] - Ew[0])
+    h = (Iw - base) if kind == 'anodic' else (base - Iw)
+    k = int(np.argmax(h))
+    top = h[k]
+    if not top > 0:
+        return np.nan, np.nan
+    half = top / 2.0
+
+    def cross(rng):
+        prev = k
+        for i in rng:
+            if h[i] < half:
+                f = (half - h[i]) / (h[prev] - h[i])
+                return Ew[i] + f * (Ew[prev] - Ew[i])
+            prev = i
+        return np.nan
+
+    left = cross(range(k - 1, -1, -1))
+    right = cross(range(k + 1, Ew.size))
+    if not (np.isfinite(left) and np.isfinite(right)):
+        return np.nan, float(Ew[k])
+    return float(right - left), float(Ew[k])
+
+
 def _peaks_columns(v, curve):
+    if v.key == 'Ehalf':
+        return [f'Ehalf_{curve}']
+    if v.key == 'fwhm':
+        return [f'FWHM_an_{curve}', f'FWHM_cath_{curve}']
     if v.key == 'positions':
         return [f'anodic_E_{curve}', f'anodic_I_{curve}',
                 f'cathodic_E_{curve}', f'cathodic_I_{curve}']
@@ -704,6 +758,14 @@ def _peaks_columns(v, curve):
 
 def _peaks_compute(ctx, v, curve):
     aE, aI, cE, cI = ctx.peaks(curve)
+    if v.key == 'Ehalf':
+        ok = np.isfinite(aE) and np.isfinite(cE)
+        return {f'Ehalf_{curve}': (aE + cE) / 2.0 if ok else np.nan}
+    if v.key == 'fwhm':
+        c = ctx.curve(curve)
+        fa, _ = peak_fwhm(c.E, c.I, c.t, 'fwd', *ctx.an_window, kind='anodic')
+        fc, _ = peak_fwhm(c.E, c.I, c.t, 'bwd', *ctx.cath_window, kind='cathodic')
+        return {f'FWHM_an_{curve}': fa, f'FWHM_cath_{curve}': fc}
     if v.key == 'positions':
         return {f'anodic_E_{curve}': aE, f'anodic_I_{curve}': aI,
                 f'cathodic_E_{curve}': cE, f'cathodic_I_{curve}': cI}
@@ -719,11 +781,14 @@ def _peaks_compute(ctx, v, curve):
 PEAKS = MetricFamily(
     key='peaks', label='Peaks',
     description='Anodic maximum and cathodic minimum inside their windows, '
-                'the ratio Ia/|Ic| and the peak separation dEp = Epa - Epc.',
+                'the ratio Ia/|Ic|, the peak separation dEp = Epa - Epc, the half-wave '
+                'potential E1/2 = (Epa + Epc) / 2 and the width of each peak (FWHM).',
     curves=('raw', 'corr'),
     variants=[Variant('positions', 'Peak potentials and currents'),
               Variant('ratio', 'Current ratio Ia/|Ic|'),
-              Variant('dEp', 'Peak separation dEp')],
+              Variant('dEp', 'Peak separation dEp'),
+              Variant('Ehalf', 'Half-wave potential E1/2 = (Epa + Epc) / 2', default_on=False),
+              Variant('fwhm', 'Peak width (FWHM)', default_on=False)],
     compute=_peaks_compute, columns=_peaks_columns)
 
 
