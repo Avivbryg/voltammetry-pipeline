@@ -3307,6 +3307,35 @@ PARAM_HELP = [
      "ושל d²I/dE² הגדול ביותר (הכיפוף החד ביותר, היכן שהעלייה מתחילה). משתמש בהחלקת "
      "הנגזרות."),
 
+    ('section', "Capacitive current and peak charge (Metrics…)",
+     "זרם קיבולי ומטען הפיקים (Metrics…)"),
+    ('', "Both families are off in the Default preset; switch them on under Metrics…. "
+         "Forward = the rising branch of the sweep, backward = the falling branch, also "
+         "when a cycle starts in the middle of the potential range.",
+     "שתי המשפחות כבויות ב-preset ‏Default; מדליקים אותן ב-Metrics…. קדימה = הענף העולה של "
+     "הסריקה, אחורה = הענף היורד, גם כשמחזור מתחיל באמצע טווח הפוטנציאלים."),
+    ('cap_Ifwd_raw, cap_Ibwd_raw, cap_Ihalf_raw, cap_Cdl_mF_raw',
+     "Mean current in the capacitive window (default 1.00-1.10 V, below the redox peaks) on "
+     "the forward and on the backward sweep, half their difference (the double-layer "
+     "charging current), and Cdl = half difference / scan rate, in mF. The forward and "
+     "backward values are the baselines of peak integration.",
+     "הזרם הממוצע בחלון הקיבולי (ברירת מחדל 1.00-1.10 V, מתחת לפיקים) בסריקה קדימה ובסריקה "
+     "אחורה, מחצית ההפרש ביניהם (זרם הטעינה של השכבה הכפולה), ו-Cdl = מחצית ההפרש / מהירות "
+     "הסריקה, ב-mF. הערכים קדימה ואחורה הם קווי הבסיס של אינטגרציית הפיקים."),
+    ('Qa_cap_raw, Qc_cap_raw, QcQa_cap_raw  (also _lin, _none)',
+     "Charge under the anodic peak (forward sweep, anodic window) and the cathodic peak "
+     "(backward sweep, cathodic window), in mA·s, integrated over time. _cap subtracts the "
+     "capacitive current of that sweep (the main method), _lin a straight line between the "
+     "window ends, _none nothing. QcQa = |Qc| / Qa: how much of the oxidation charge comes "
+     "back on reduction. With urea the current stays anodic on part of the backward sweep, "
+     "so a positive Qc means the cathodic window reaches into it: narrow the window to the "
+     "reduction peak.",
+     "המטען מתחת לפיק האנודי (סריקה קדימה, חלון אנודי) ומתחת לפיק הקתודי (סריקה אחורה, חלון "
+     "קתודי), ב-mA·s, באינטגרציה על הזמן. _cap מחסיר את הזרם הקיבולי של אותה סריקה (השיטה "
+     "העיקרית), _lin קו ישר בין קצות החלון, _none כלום. QcQa = |Qc| / Qa: כמה ממטען החמצון "
+     "חוזר בחיזור. עם אוריאה הזרם נשאר אנודי בחלק מהסריקה אחורה, ולכן Qc חיובי פירושו שהחלון "
+     "הקתודי נכנס לאזור הזה: יש לצמצם את החלון לפיק החיזור."),
+
     ('section', "Currents at fixed potentials", "זרמים בפוטנציאלים קבועים"),
     ('raw_I_fwd_<E>, raw_I_bwd_<E>, raw_I_for_back_<E>',
      "The cycle is split at its highest potential into a forward and a backward sweep. "
@@ -6094,7 +6123,8 @@ class CVApp:
             curves={'raw': raw, 'corr': corr},
             an_window=windows[0], cath_window=windows[1],
             junction_range=JUNCTION_RANGE, onset_min_run=min_run,
-            smooth_derivatives=lambda y: self._maybe_smooth(y, for_what='derivatives'))
+            smooth_derivatives=lambda y: self._maybe_smooth(y, for_what='derivatives'),
+            **mf.shared_settings(self.metric_selection))
 
 
     def run_analysis(self, pairs=None, interactive=True):
