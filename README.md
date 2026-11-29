@@ -96,15 +96,35 @@ The lists are saved in `~/.cv_overlay_settings.json`. The defaults (`ACT-night`,
 For many experiments, `analyzer/cv_batch.py` analyzes every CV file under a folder without the window, on all processor cores, and writes one CSV per experiment with its settings record, ready for CV Explorer:
 
 ```bash
+python analyzer/cv_batch.py "path/to/experiments" --out "path/to/results" --check     # first: do the settings fit?
 python analyzer/cv_batch.py "path/to/experiments" --out "path/to/results"
 python analyzer/cv_batch.py "path/to/experiments" --out screening --cycles "10,100,500,1000" --pm 2 --preset Everything
 ```
 
+- `--check`: a preflight check, before analyzing everything. It looks at the first, middle and last cycle of every file and reports, over the whole folder:
+  - the cycles per file and any requested cycles that are missing;
+  - the potential range actually scanned and the scan rates;
+  - **where the anodic and cathodic peaks really are, by anion**: found in the data, independently of the windows, with the share inside the current windows and a suggested window per anion;
+  - the plausibility warnings as a share of the experiments.
+
+  It takes seconds to a minute.
 - `--cycles` / `--pm`: only these cycles, each widened by ± pm (e.g. for a quick screening run).
 - `--preset`: Default, Quick, Everything (every family and variant), a preset saved in the program, or a .json selection.
-- Output names follow CV Explorer's `Anion_Station_Electrode_Measurement_Laborant` pattern, guessed from the file **and folder** names. `experiments.csv` lists each source file with its output name and the guessed anion, station and so on, so they can be checked.
-- A file whose result is up to date (same source file, selection, settings, cycles and version) is skipped. Source files are only read.
+- Output names follow CV Explorer's `Anion_Station_Electrode_Measurement_Laborant` pattern, guessed from the file **and folder** names.
+- A file whose result is up to date (same source file, selection, settings, cycles and version) is skipped. **A result that a new run replaces is moved to `_previous/<time of that run>/`, never deleted.** Source files are only read.
 - The result is identical to the program's export (`tests/compare_batch.py`).
+
+Output folder (CV Explorer loads only the top level, so `_batch` and `_previous` never appear there as experiments):
+
+```
+results/
+  <Anion_Station_Electrode_Measurement_Laborant>.csv   one per experiment (+ .settings.json)
+  _batch/experiments.csv       source file -> output name and the guessed details: check it
+  _batch/all_cycles.csv        every experiment in one table, experiment details in front
+  _batch/warnings_summary.txt  plausibility warnings over the whole run
+  _batch/preflight.txt, .csv   the --check report
+  _previous/<time>/            results replaced by a later run
+```
 
 ### Code layout and tests
 
