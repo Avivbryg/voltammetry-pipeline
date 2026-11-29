@@ -89,6 +89,17 @@ The lists are saved in `~/.cv_overlay_settings.json`. The defaults (`ACT-night`,
 
 **Export Analysis CSV** writes one row per cycle with all computed metrics: raw and OER-corrected peak values, charges, onsets, and fixed-potential currents. The default export folder is `~/CV_Analyzer_exports`. Both the data folder and the export folder can be changed under **File → Set default folders…**, and the choice is remembered in `~/.cv_overlay_settings.json`.
 
+### Code layout and tests
+
+The per-cycle metrics live in `analyzer/metric_families.py`, separate from the window code. Each kind of parameter (peaks, charge, onset, fixed potentials, junction) is a *metric family* in one registry, and the table, the analysis loop and the CSV export all read their columns from it. See [docs/metric_families_spec.md](docs/metric_families_spec.md) for the plan this is part of.
+
+```bash
+python tests/test_metric_families.py                      # unit checks, no window
+python tests/compare_exports.py sample_data/*.mpt          # export identical to main?
+```
+
+`compare_exports.py` exports the given files with this checkout and with another git ref (`--ref`, default `main`) and reports every cell that differs.
+
 ### Background
 
 I built this tool during my M.Sc. in Chemistry at the Technion, while studying how intercalated anions affect α-Ni(OH)₂ activity toward the urea oxidation reaction. It grew over many versions from a plotting script into the tool I used to analyze all of my CV data, hundreds to thousands of cycles per experiment. The guided tutorial and folder setup were added so that another researcher can pick it up and run it without help.
