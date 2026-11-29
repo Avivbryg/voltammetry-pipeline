@@ -3272,6 +3272,40 @@ PARAM_HELP = [
      "השנייה d²I/dE². 20 % הנקודות הראשונות משמשות כקו בסיס (ממוצע וסטיית תקן). ה-onset "
      "הוא הפוטנציאל הראשון שבו האינטגרל נשאר מעל ממוצע + k × סטיית תקן במשך 'min_run' "
      "נקודות ברצף (תפריט ⋮). k גבוה יותר = נדרשת עלייה בולטת יותר."),
+    ('', "More onset definitions can be switched on under Metrics… (off in the Default "
+         "preset). They all use the rising branch of the sweep inside the onset window "
+         "(by default the anodic window; each definition can have its own, e.g. a "
+         "catalysis window above the redox peak). If the condition already holds at the "
+         "first point of the window, the onset lies before the window and the cell is "
+         "blank.",
+     "הגדרות onset נוספות אפשר להדליק ב-Metrics… (כבויות ב-preset ‏Default). כולן "
+     "משתמשות בענף העולה של הסריקה בתוך חלון ה-onset (כברירת מחדל החלון האנודי; לכל "
+     "הגדרה אפשר לקבוע חלון משלה, למשל חלון קטליזה מעל פיק החמצון-חיזור). אם התנאי "
+     "מתקיים כבר בנקודה הראשונה של החלון, ה-onset נמצא לפני החלון והתא נשאר ריק."),
+    ('onset_abs<I>mA_raw  (e.g. onset_abs0p1mA_raw)',
+     "The first potential where the current reaches a set value (0.1 mA = 0p1mA). "
+     "Simple and directly comparable between samples.",
+     "הפוטנציאל הראשון שבו הזרם מגיע לערך קבוע (0.1 mA = 0p1mA). פשוט, וניתן להשוואה "
+     "ישירה בין דגימות."),
+    ('onset_base<n>sd_raw  (e.g. onset_base5sd_raw)',
+     "A straight line is fitted to the rising branch in the baseline window (default "
+     "1.00-1.10 V, below the redox peak). The onset is the first potential where the "
+     "current exceeds that line by n times the scatter (std) of the baseline points.",
+     "מתאימים קו ישר לענף העולה בחלון קו הבסיס (ברירת מחדל 1.00-1.10 V, מתחת לפיק). "
+     "ה-onset הוא הפוטנציאל הראשון שבו הזרם עולה על הקו ב-n פעמים הפיזור (סטיית התקן) "
+     "של נקודות קו הבסיס."),
+    ('onset_tangent_raw',
+     "The tangent at the steepest point of the rise (largest dI/dE) is extended down to "
+     "the baseline line; the onset is where they meet. The textbook construction.",
+     "ממשיכים את המשיק בנקודה התלולה ביותר של העלייה (dI/dE הגדול ביותר) עד קו הבסיס; "
+     "ה-onset הוא נקודת המפגש. הבנייה הקלאסית מספרי הלימוד."),
+    ('onset_dImax_raw, onset_d2Imax_raw',
+     "The potential of the largest dI/dE (steepest rise, the inflection of the peak "
+     "edge) and of the largest d²I/dE² (sharpest bend, where the rise starts). Uses the "
+     "derivative smoothing.",
+     "הפוטנציאל של dI/dE הגדול ביותר (העלייה התלולה ביותר, נקודת הפיתול של שפת הפיק) "
+     "ושל d²I/dE² הגדול ביותר (הכיפוף החד ביותר, היכן שהעלייה מתחילה). משתמש בהחלקת "
+     "הנגזרות."),
 
     ('section', "Currents at fixed potentials", "זרמים בפוטנציאלים קבועים"),
     ('raw_I_fwd_<E>, raw_I_bwd_<E>, raw_I_for_back_<E>',
