@@ -17,6 +17,7 @@ record, ready for CV Explorer.
 --preset     Default | Quick | Everything | a user preset name | a .json
              selection file (default: Default)
 --force      analyze again even if an up-to-date result exists
+--top-only   only the files directly in the source folder, not in subfolders
 
 Output folder:
   <name>.csv, <name>.settings.json   one pair per experiment. <name> follows
@@ -66,8 +67,9 @@ META_COLS = ['experiment', 'anion', 'station', 'electrode', 'meas', 'laborant']
 
 # ---------------- finding files and naming them ----------------
 
-def find_data_files(sources, exclude=None):
-    """Every CV data file under the given folders / files, sorted."""
+def find_data_files(sources, exclude=None, recursive=True):
+    """Every CV data file under the given folders / files, sorted.
+    recursive=False: only the files directly in each folder."""
     exclude = os.path.abspath(exclude) if exclude else None
     out = []
     for src in sources:
@@ -79,6 +81,8 @@ def find_data_files(sources, exclude=None):
             if exclude and os.path.abspath(root).startswith(exclude):
                 continue
             dirs.sort()
+            if not recursive:
+                dirs[:] = []
             for fn in sorted(files):
                 p = os.path.join(root, fn)
                 if cv_core.is_cv_data_file(p):
@@ -93,11 +97,22 @@ def _clean(part):
     return re.sub(r'-{2,}', '-', s) or 'NA'
 
 
+# CV Explorer's file name pattern: five fields separated by '_'
+PATTERN_RE = re.compile(r'^(?P<anion>[^_]+)_(?P<station>[^_]+)_(?P<electrode>[^_]+)_'
+                        r'(?P<meas>[^_]+)_(?P<laborant>[^_]+)$')
+
+
 def guess_meta(path, root):
-    """Anion / station / electrode / measurement / laborant from the path of
-    the file relative to the source folder (folder names included)."""
+    """Anion / station / electrode / measurement / laborant. A file already
+    named in CV Explorer's pattern keeps its name exactly; otherwise the
+    fields are guessed from the path relative to the source folder (folder
+    names included)."""
     rel = os.path.relpath(path, root) if root else os.path.basename(path)
     rel = rel.replace('\\', '/')
+    stem = os.path.splitext(os.path.basename(path))[0]
+    m = PATTERN_RE.match(stem)
+    if m and all(re.fullmatch(r'[0-9A-Za-z.\-]+', v) for v in m.groupdict().values()):
+        return {**m.groupdict(), 'relative_path': rel, 'named': 'kept'}
     try:
         import cv_analyzer   # the program's own guesser and naming lists
         g = cv_analyzer.guess_name_parts(rel)
@@ -114,6 +129,7 @@ def guess_meta(path, root):
         'meas': g.get('meas') or _clean(stem),
         'laborant': g.get('laborant') or '',
         'relative_path': rel,
+        'named': 'guessed',
     }
 
 
@@ -245,14 +261,14 @@ def run_one(path, out_csv, meta, settings, selection, preset, cycles, force, run
 # ---------------- the whole batch ----------------
 
 def run_batch(sources, out_dir, settings=None, selection=None, preset='Default',
-              cycles=None, workers=None, force=False, progress=None):
+              cycles=None, workers=None, force=False, progress=None, recursive=True):
     """Analyze every CV file under `sources` into `out_dir`. `progress(done,
     total, summary)` is called after each file. Returns the list of
     summaries (also written to _batch/experiments.csv)."""
     settings = settings or cv_core.default_settings()
     selection = mf.normalize_selection(selection or mf.builtin_preset('Default'))
     os.makedirs(out_dir, exist_ok=True)
-    paths = find_data_files(sources, exclude=out_dir)
+    paths = find_data_files(sources, exclude=out_dir, recursive=recursive)
     names = output_names(paths, _source_root(sources))
     workers = max(1, int(workers or (os.cpu_count() or 2) - 1))
     run_id = time.strftime('%Y-%m-%dT%H:%M:%S')
@@ -279,7 +295,7 @@ def run_batch(sources, out_dir, settings=None, selection=None, preset='Default',
     bdir = os.path.join(out_dir, BATCH_DIR)
     os.makedirs(bdir, exist_ok=True)
     _keep_old_top_level_list(out_dir)
-    cols = ['output', 'anion', 'station', 'electrode', 'meas', 'laborant', 'status', 'rows',
+    cols = ['output', 'named', 'anion', 'station', 'electrode', 'meas', 'laborant', 'status', 'rows',
             'warnings', 'errors', 'missing_cycles', 'seconds', 'previous', 'relative_path',
             'source']
     with open(os.path.join(bdir, 'experiments.csv'), 'w', newline='', encoding='utf-8-sig') as fh:
@@ -362,7 +378,7 @@ def load_selection(preset):
 
 def preflight_main(a, settings, selection, cycles, t0):
     import cv_preflight
-    paths = find_data_files(a.sources, exclude=a.out)
+    paths = find_data_files(a.sources, exclude=a.out, recursive=not a.top_only)
     names = output_names(paths, _source_root(a.sources))
     print(f"Preflight: {len(paths)} file(s), {a.sample} cycle(s) each ...", flush=True)
     results = cv_preflight.run_preflight(paths, names, settings, selection, cycles,
@@ -395,6 +411,8 @@ def main(argv=None):
     ap.add_argument('--preset', default='Default')
     ap.add_argument('--workers', type=int, default=0, help='parallel processes (default: cores - 1)')
     ap.add_argument('--force', action='store_true')
+    ap.add_argument('--top-only', action='store_true',
+                    help='only the files directly in the source folder(s), not in subfolders')
     ap.add_argument('--ref', default='RHE', help='reference electrode (as in the program)')
     ap.add_argument('--ph', type=float, default=14.0)
     ap.add_argument('--an', default='1.35,1.50', help='anodic peak window, V vs RHE')
@@ -417,7 +435,7 @@ def main(argv=None):
               f"{s['output']}", flush=True)
 
     res = run_batch(a.sources, a.out, settings, selection, preset, cycles,
-                    a.workers or None, a.force, progress)
+                    a.workers or None, a.force, progress, recursive=not a.top_only)
     n_rows = sum(s['rows'] for s in res)
     failed = [s for s in res if s['status'].startswith('FAILED')]
     bdir = os.path.join(a.out, BATCH_DIR)
