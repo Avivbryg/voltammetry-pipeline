@@ -3897,6 +3897,210 @@ class TestSampleDialog(tk.Toplevel):
         super().destroy()
 
 
+class BatchDialog(tk.Toplevel):
+    """Analyze a whole folder with the current Metrics selection and the main
+    window's settings (pH, reference, windows, smoothing), in parallel, with
+    no dialog per file: analyzer/cv_batch.py in a separate process. One CSV
+    and settings record per experiment, plus _batch/ (list, combined table,
+    warnings) and _previous/ (earlier results that a run replaces)."""
+
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self.title("Batch: analyze a whole folder")
+        self.geometry("880x720")
+        self.minsize(700, 560)
+        self._proc = None
+        st = getattr(app, '_batch_settings', None) or {}
+        pad = dict(padx=10, pady=(6, 0))
+        bold = ('TkDefaultFont', 9, 'bold')
+
+        tk.Label(self, text="Data folder", font=bold, anchor='w').pack(fill='x', **pad)
+        f1 = tk.Frame(self); f1.pack(fill='x', padx=10)
+        self.src = tk.StringVar(value=st.get('src') or (app.open_roots[-1] if app.open_roots else ''))
+        tk.Entry(f1, textvariable=self.src).pack(side='left', fill='x', expand=True)
+        tk.Button(f1, text="Browse…", command=lambda: self._browse(self.src)).pack(side='left', padx=(4, 0))
+        f2 = tk.Frame(self); f2.pack(fill='x', padx=10, pady=(4, 0))
+        self.recursive = tk.BooleanVar(value=st.get('recursive', False))
+        tk.Checkbutton(f2, text="include subfolders", variable=self.recursive).pack(side='left')
+        tk.Label(f2, text="   skip names like").pack(side='left')
+        self.skip = tk.StringVar(value=st.get('skip', '*DEINTER*'))
+        tk.Entry(f2, textvariable=self.skip, width=14).pack(side='left', padx=(4, 0))
+        f2b = tk.Frame(self); f2b.pack(fill='x', padx=10, pady=(2, 0))
+        tk.Label(f2b, text="only names containing").pack(side='left')
+        self.name = tk.StringVar(value=st.get('name', ''))
+        tk.Entry(f2b, textvariable=self.name, width=24).pack(side='left', padx=(4, 0))
+        tk.Label(f2b, text="(e.g. UOS, or UAL-ACT,UOS; comma = any of them)",
+                 fg='#666666').pack(side='left', padx=(6, 0))
+
+        tk.Label(self, text="Results folder", font=bold, anchor='w').pack(fill='x', **pad)
+        f3 = tk.Frame(self); f3.pack(fill='x', padx=10)
+        default_out = os.path.join(os.path.expanduser('~'), 'cv_results',
+                                   re.sub(r'[^0-9A-Za-z.-]+', '_', app.metric_preset_label()) or 'results')
+        self.out = tk.StringVar(value=st.get('out') or default_out)
+        tk.Entry(f3, textvariable=self.out).pack(side='left', fill='x', expand=True)
+        tk.Button(f3, text="Browse…", command=lambda: self._browse(self.out)).pack(side='left', padx=(4, 0))
+
+        tk.Label(self, text="Cycles", font=bold, anchor='w').pack(fill='x', **pad)
+        f4 = tk.Frame(self); f4.pack(fill='x', padx=10)
+        self.cyc_all = tk.BooleanVar(value=st.get('cyc_all', True))
+        tk.Radiobutton(f4, text="all", value=True, variable=self.cyc_all).pack(side='left')
+        tk.Radiobutton(f4, text="only:", value=False, variable=self.cyc_all).pack(side='left')
+        self.cycles = tk.StringVar(value=st.get('cycles', '1-10, 65, 998'))
+        tk.Entry(f4, textvariable=self.cycles, width=22).pack(side='left')
+        tk.Label(f4, text="±").pack(side='left', padx=(6, 0))
+        self.pm = tk.StringVar(value=st.get('pm', '0'))
+        tk.Entry(f4, textvariable=self.pm, width=4).pack(side='left')
+
+        tk.Label(self, text=f"Metrics: {app.metric_preset_label()} "
+                            f"({len(mf.selection_columns(app.metric_selection)) - 2} columns) - "
+                            f"pH, reference, windows and smoothing as set in the main window. "
+                            f"Files already analyzed with the same settings are skipped; results "
+                            f"a run replaces are kept in _previous.",
+                 fg='#555555', anchor='w', justify='left', wraplength=730).pack(fill='x', **pad)
+
+        bar = tk.Frame(self); bar.pack(fill='x', padx=10, pady=(8, 4))
+        self.btn_check = tk.Button(bar, text="Check first", command=lambda: self._start(check=True))
+        self.btn_check.pack(side='left')
+        self.btn_run = tk.Button(bar, text="Run", width=10, command=self._start)
+        self.btn_run.pack(side='left', padx=(6, 0))
+        self.btn_stop = tk.Button(bar, text="Stop", command=self._stop, state='disabled')
+        self.btn_stop.pack(side='left', padx=(6, 0))
+        tk.Button(bar, text="Open results folder", command=self._open_out).pack(side='left', padx=(12, 0))
+        tk.Button(bar, text="Close", command=self.destroy).pack(side='right')
+        self.progress = ttk.Progressbar(self, mode='determinate')
+        self.progress.pack(fill='x', padx=10)
+        self.status = tk.Label(self, text="", anchor='w', justify='left', fg='#0a4d8c',
+                               wraplength=840)
+        self.status.pack(fill='x', padx=10)
+        lf = tk.Frame(self); lf.pack(fill='both', expand=True, padx=10, pady=(2, 10))
+        sb = tk.Scrollbar(lf, orient='vertical')
+        self.log = tk.Text(lf, font=('Consolas', 9), wrap='none', yscrollcommand=sb.set, height=12)
+        sb.config(command=self.log.yview)
+        sb.pack(side='right', fill='y')
+        self.log.pack(fill='both', expand=True)
+
+    def _browse(self, var):
+        d = filedialog.askdirectory(parent=self, initialdir=var.get() or None)
+        if d:
+            var.set(d)
+
+    def _open_out(self):
+        if os.path.isdir(self.out.get()):
+            os.startfile(self.out.get())
+
+    def _start(self, check=False):
+        src, out = self.src.get().strip(), self.out.get().strip()
+        if not os.path.isdir(src):
+            messagebox.showerror("Batch", "Choose the data folder.", parent=self)
+            return
+        if not out:
+            messagebox.showerror("Batch", "Choose a results folder.", parent=self)
+            return
+        try:
+            pm = int(self.pm.get() or 0)
+            if not self.cyc_all.get():
+                cv_core.parse_cycle_list(self.cycles.get())
+        except Exception:
+            messagebox.showerror("Batch", "Check the cycle numbers.", parent=self)
+            return
+        self.app._batch_settings = {'src': src, 'out': out, 'recursive': self.recursive.get(),
+                                    'skip': self.skip.get(), 'name': self.name.get(),
+                                    'cyc_all': self.cyc_all.get(), 'cycles': self.cycles.get(),
+                                    'pm': self.pm.get()}
+        a = self.app
+        try:
+            pH = float(a.ph_var.get())
+        except Exception:
+            pH = 14.0
+        try:
+            windows = ((float(a.an_low.get()), float(a.an_high.get())),
+                       (float(a.cath_low.get()), float(a.cath_high.get())))
+        except Exception:
+            windows = ((1.35, 1.50), (1.25, 1.40))
+        tmp = tempfile.mkdtemp(prefix='cv_batch_')
+        sel_f, set_f = os.path.join(tmp, 'selection.json'), os.path.join(tmp, 'settings.json')
+        with open(sel_f, 'w', encoding='utf-8') as fh:
+            json.dump(a.metric_selection, fh)
+        with open(set_f, 'w', encoding='utf-8') as fh:
+            json.dump(a._run_settings_snapshot(pH, windows), fh, default=str)
+        here = os.path.dirname(os.path.abspath(__file__))
+        cmd = [sys.executable, os.path.join(here, 'cv_batch.py'), src, '--out', out,
+               '--preset', sel_f, '--settings', set_f, '--preset-label', a.metric_preset_label(),
+               '--name', self.name.get()]
+        for pat in [x.strip() for x in self.skip.get().split(',') if x.strip()]:
+            cmd += ['--skip', pat]
+        if not self.recursive.get():
+            cmd.append('--top-only')
+        if not self.cyc_all.get():
+            cmd += ['--cycles', self.cycles.get(), '--pm', str(pm)]
+        if check:
+            cmd.append('--check')
+        self._checking = check
+        self.log.delete('1.0', 'end')
+        self.progress.config(value=0)
+        self.status.config(text="Checking a few cycles of every file…" if check else "Running…",
+                           fg='#0a4d8c')
+        env = dict(os.environ, PYTHONIOENCODING='utf-8')
+        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True, encoding='utf-8', errors='replace', env=env,
+                                      creationflags=flags)
+        self._q = queue.Queue()
+        threading.Thread(target=self._reader, daemon=True).start()
+        for b in (self.btn_check, self.btn_run):
+            b.config(state='disabled')
+        self.btn_stop.config(state='normal')
+        self.after(200, self._poll)
+
+    def _reader(self):
+        for line in self._proc.stdout:
+            self._q.put(line.rstrip('\n'))
+        self._q.put(None)
+
+    def _poll(self):
+        done = False
+        while not self._q.empty():
+            line = self._q.get()
+            if line is None:
+                done = True
+                continue
+            m = re.match(r'\[(\d+)/(\d+)\]', line)
+            if m:
+                d, n = int(m.group(1)), int(m.group(2))
+                self.progress.config(maximum=n, value=d)
+                self.status.config(text=f"{d}/{n} files")
+            self.log.insert('end', line + '\n')
+            self.log.see('end')
+        if not done:
+            self.after(200, self._poll)
+            return
+        code = self._proc.wait()
+        self._proc = None
+        for b in (self.btn_check, self.btn_run):
+            b.config(state='normal')
+        self.btn_stop.config(state='disabled')
+        ok_text = ("Check done: the report is below (and in _batch/preflight.txt). "
+                   "Adjust Metrics or the main window if needed, then Run."
+                   if self._checking else "Done. Results in " + self.out.get())
+        self.status.config(text=ok_text if code == 0 else
+                                f"Finished with errors (code {code}): see the log.",
+                           fg='#0a7d33' if code == 0 else '#b00020')
+
+    def _stop(self):
+        if self._proc is not None and self._proc.poll() is None:
+            self._proc.terminate()
+            self.status.config(text="Stopped. Files already written are kept.", fg='#b00020')
+
+    def destroy(self):
+        if self._proc is not None and self._proc.poll() is None:
+            if not messagebox.askyesno("Batch", "A run is still going. Stop it and close?",
+                                       parent=self):
+                return
+            self._proc.terminate()
+        super().destroy()
+
+
 class ParamHelpWindow(tk.Toplevel):
     """What every column of the analysis table means, in English or Hebrew."""
 
@@ -5996,6 +6200,8 @@ class CVApp:
         mrow = tk.Frame(tab); mrow.pack(fill='x', padx=8, pady=(0, 6))
         self.btn_metrics = tk.Button(mrow, text="Metrics…", command=self.open_metrics_panel)
         self.btn_metrics.pack(side='left')
+        self.btn_batch = tk.Button(mrow, text="Batch…", command=lambda: BatchDialog(self))
+        self.btn_batch.pack(side='left', padx=(6, 0))
         self.btn_param_info = tk.Button(mrow, text=" i ", font=('Georgia', 10, 'bold italic'),
                                         fg='#0a4d8c', command=self.show_param_help)
         self.btn_param_info.pack(side='left', padx=(6,0))
