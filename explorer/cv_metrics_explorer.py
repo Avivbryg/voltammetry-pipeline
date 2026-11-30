@@ -41,6 +41,10 @@ try:
     import screening as _sc   # is_potential(): difference (mV) or ratio (%)
 except Exception:             # Explorer run from another folder
     _sc = None
+try:
+    import param_catalog as _pc   # where every CV Analyzer column belongs, and its unit
+except Exception:
+    _pc = None
 import pickle
 import textwrap
 
@@ -216,6 +220,10 @@ _TREE_PARAMS = {p for groups in PARAM_TREE.values() for blocks in groups.values(
 # from an older or newer Analyzer version). Shown under "Other columns" so
 # that no column is hidden from the parameter trees.
 LOADED_EXTRA_PARAMS = set()
+# Every numeric column of the loaded files. With param_catalog the parameter
+# trees are built from these (curve -> family -> group); PARAM_TREE above is
+# only the fallback when nothing is loaded or the catalog is missing.
+LOADED_PARAMS = set()
 
 
 # ========== SECTION 3: TREE WIDGETS ==========
@@ -259,6 +267,25 @@ class ParamTree(ttk.Frame):
             fav_id = self.tree.insert("", "end", text="★ Favorites", open=True)
             for p in sorted(FAVORITE_PARAMS):
                 self.tree.insert(fav_id, "end", text=p, values=(p,))
+
+        if _pc is not None and LOADED_PARAMS:
+            tree, other = _pc.build_tree(sorted(LOADED_PARAMS))
+            for curve, fams in tree.items():
+                c_id = self.tree.insert("", "end", text=curve, open=(curve == "Raw"))
+                for fam, groups in fams.items():
+                    f_id = self.tree.insert(c_id, "end", text=fam, open=False)
+                    for group, params in groups.items():
+                        g_id = self.tree.insert(f_id, "end", text=group, open=False)
+                        for p in params:
+                            u = _pc.unit_of(p)
+                            label = (f"★ {p}" if p in FAVORITE_PARAMS else p) + (f"   [{u}]" if u else "")
+                            self.tree.insert(g_id, "end", text=label, values=(p,))
+            if other:
+                o_id = self.tree.insert("", "end", text="Other columns", open=False)
+                for p in other:
+                    label = f"★ {p}" if p in FAVORITE_PARAMS else p
+                    self.tree.insert(o_id, "end", text=label, values=(p,))
+            return
 
         for domain, groups in PARAM_TREE.items():
             dom_id = self.tree.insert("", "end", text=domain, open=True)
@@ -558,6 +585,10 @@ def infer_unit(param: str):
     - Q -> mC (mA * s)
     - ratios -> None (unitless)
     """
+    if _pc is not None and param and _pc.classify(param) is not None:
+        u = _pc.unit_of(param)
+        return u.replace("*", "\u00b7") if u else None
+
     p = (param or "").lower()
 
     # unitless
@@ -615,6 +646,33 @@ class Experiment:
             c for c in self.df.columns
             if c not in ("cycle",) and pd.api.types.is_numeric_dtype(self.df[c])
         ]
+
+        # The settings record written next to the CSV (<name>.settings.json):
+        # what produced the file, and - from the batch runner - every
+        # plausibility warning as (cycle, column).
+        self.record = None
+        self.flagged = set()
+        side = os.path.splitext(path)[0] + ".settings.json"
+        if os.path.exists(side):
+            try:
+                with open(side, encoding="utf-8") as fh:
+                    self.record = json.load(fh)
+                for w in self.record.get("plausibility_warnings", []):
+                    if len(w) >= 4:
+                        col = str(w[3])
+                        self.flagged.add((int(w[1]), col))
+                        # a poor Tafel fit is recorded on its R^2 column; the
+                        # slope next to it is the value that is unreliable
+                        if col.startswith("act_tafel_") and "_R2_" in col:
+                            self.flagged.add((int(w[1]), col.replace("_R2_", "_mVdec_")))
+            except Exception:
+                self.record = None
+
+    def flagged_mask(self, param: str, cycles) -> np.ndarray:
+        """True where the value of `param` in that cycle has a quality warning."""
+        if not self.flagged:
+            return np.zeros(len(cycles), dtype=bool)
+        return np.array([(int(c), param) in self.flagged for c in cycles], dtype=bool)
 
     @property
     def anion(self) -> str:
@@ -1075,6 +1133,7 @@ class CVExplorer(tk.Tk):
         self.pvc_exp_cb = ttk.Combobox(left, state="readonly", width=42)
         self.pvc_exp_cb.pack(anchor="w", pady=(0, 8))
         self.pvc_exp_cb.bind("<<ComboboxSelected>>", lambda e: self._pvc_on_experiment_changed())
+        ttk.Button(left, text="Settings record…", command=self._show_record).pack(anchor="w", pady=(0, 8))
 
         ttk.Label(left, text="Parameters (multi-select)").pack(anchor="w")
         self.pvc_param_tree = ParamTree(left)
@@ -1295,8 +1354,19 @@ class CVExplorer(tk.Tk):
             left, state="readonly", width=34,
             values=["Across experiments (aggregate cycles)", "Across all cycles (stacked)"]
         )
-        self.tcorr_mode.pack(anchor="w", pady=(0, 8))
-        self.tcorr_mode.set("Across all cycles (stacked)")
+        self.tcorr_mode.pack(anchor="w", pady=(0, 2))
+        self.tcorr_mode.set("Across experiments (aggregate cycles)")
+        self.tcorr_warn = ttk.Label(left, text="", foreground="#b00020", wraplength=300,
+                                    justify="left")
+        self.tcorr_warn.pack(anchor="w", pady=(0, 8))
+
+        def _tcorr_mode_note(_e=None):
+            stacked = "stacked" in self.tcorr_mode.get()
+            self.tcorr_warn.config(text=(
+                "Stacking every cycle of every experiment turns the common drift with "
+                "cycle number into correlations. To compare experiments at the same "
+                "cycle, use the Screening tab." if stacked else ""))
+        self.tcorr_mode.bind("<<ComboboxSelected>>", _tcorr_mode_note, add="+")
 
         ttk.Label(left, text="Aggregation (for 'Across experiments')").pack(anchor="w")
         self.tcorr_agg = ttk.Combobox(left, state="readonly", width=34, values=["mean", "median", "last"])
@@ -1504,10 +1574,13 @@ class CVExplorer(tk.Tk):
         all_params = self._all_numeric_params(filtered)
 
         # Columns the parameter trees don't list yet -> "Other columns"
-        extra = set(self._all_numeric_params(sorted(self.experiments))) - _TREE_PARAMS
-        if extra != LOADED_EXTRA_PARAMS:
+        loaded = set(self._all_numeric_params(sorted(self.experiments)))
+        extra = loaded - _TREE_PARAMS
+        if extra != LOADED_EXTRA_PARAMS or loaded != LOADED_PARAMS:
             LOADED_EXTRA_PARAMS.clear()
             LOADED_EXTRA_PARAMS.update(extra)
+            LOADED_PARAMS.clear()
+            LOADED_PARAMS.update(loaded)
             for inst in list(_PARAM_TREE_INSTANCES):
                 try:
                     inst._build_tree()
@@ -1582,6 +1655,52 @@ class CVExplorer(tk.Tk):
                 pass
 
     # ========== SECTION 12: PLOTTING ==========
+    def _show_record(self):
+        """What produced the selected experiment's CSV (its .settings.json)."""
+        stem = self.pvc_exp_cb.get()
+        exp = self.experiments.get(stem)
+        if exp is None:
+            messagebox.showwarning("Settings record", "Select an experiment.")
+            return
+        rec = exp.record
+        if not rec:
+            messagebox.showinfo("Settings record",
+                                f"{stem}\n\nNo settings record next to this file (it was "
+                                "exported by an older CV Analyzer, or the .settings.json was "
+                                "not copied with it).")
+            return
+        st = rec.get("analysis_settings", {})
+        sm = st.get("smoothing", {}) or {}
+        sel = (rec.get("metrics", {}) or {}).get("selection", {}).get("families", {})
+        fams = [k for k, v in sel.items() if v.get("on")]
+        peaks = (sel.get("peaks", {}).get("variants", {}).get("positions", {}) or {}).get("params", {})
+        warn = rec.get("plausibility_warnings", [])
+        by = {}
+        for w in warn:
+            by[w[2]] = by.get(w[2], 0) + 1
+        lines = [
+            f"{stem}",
+            "",
+            f"Written:        {rec.get('written', '?')}   by {rec.get('program', '?')} {rec.get('version', '')}",
+            f"Preset:         {(rec.get('metrics') or {}).get('preset', '?')}",
+            f"Families on:    {', '.join(fams) if fams else '?'}",
+            f"Rows / columns: {rec.get('rows', '?')} / {len(rec.get('columns', []))}",
+            f"Reference, pH:  {st.get('reference_electrode', '?')}, {st.get('pH', '?')}",
+            f"Anodic window:  {peaks.get('an_window') or st.get('anodic_window_V', '?')} V",
+            f"Cathodic window:{' '}{peaks.get('cath_window') or st.get('cathodic_window_V', '?')} V",
+            f"Smoothing:      {sm.get('method', '?')}, window {sm.get('window', '?')}"
+            f"{', for derivatives' if sm.get('for_derivatives') else ''}",
+            f"Source:         {(rec.get('experiment') or {}).get('relative_path') or ', '.join(rec.get('files', []))}",
+            "",
+            f"Quality warnings: {len(warn)}" + ("" if not by else "  (" + ", ".join(f"{k}: {v}" for k, v in sorted(by.items())) + ")"),
+        ]
+        w = tk.Toplevel(self)
+        w.title("Settings record")
+        t = tk.Text(w, font=("Consolas", 9), width=100, height=len(lines) + 2, wrap="word")
+        t.insert("1.0", "\n".join(lines))
+        t.config(state="disabled")
+        t.pack(fill="both", expand=True, padx=8, pady=8)
+
     # ---------- self-normalized values (relative to a range of cycles) ----------
     def _add_norm_controls(self, parent, key):
         """'Values: absolute / relative to cycles a-b' for a cycle plot."""
@@ -1603,6 +1722,13 @@ class CVExplorer(tk.Tk):
         ent.bind("<Return>", lambda e: replot())
         ttk.Label(box, text="Each experiment against its own median over those cycles: "
                             "Δ in mV for potentials and widths, % for currents and charges.",
+                  foreground="#666", wraplength=290).pack(anchor="w", padx=6, pady=(0, 4))
+        hide = tk.BooleanVar(value=False)
+        setattr(self, f"{key}_hide_flagged_var", hide)
+        ttk.Checkbutton(box, text="Hide values with a quality warning", variable=hide,
+                        command=replot).pack(anchor="w", padx=6)
+        ttk.Label(box, text="(from the settings record of batch results: only the warned "
+                            "values of the plotted parameter are hidden)",
                   foreground="#666", wraplength=290).pack(anchor="w", padx=6, pady=(0, 4))
 
     def _norm_settings(self, key):
@@ -1667,6 +1793,8 @@ class CVExplorer(tk.Tk):
             if p not in df.columns:
                 continue
             y = pd.to_numeric(df[p], errors="coerce").values.astype(float)
+            if self.pvc_hide_flagged_var.get():
+                y[exp.flagged_mask(p, x)] = np.nan
             y = self._transform(p, x, y, *self._norm_settings("pvc"))
             m = ~np.isnan(y)
             if not np.any(m):
@@ -1797,6 +1925,8 @@ class CVExplorer(tk.Tk):
 
             x = df["cycle"].values.astype(int)
             y = pd.to_numeric(df[param], errors="coerce").values.astype(float)
+            if self.evc_hide_flagged_var.get():
+                y[exp.flagged_mask(param, x)] = np.nan
             y = self._transform(param, x, y, *norm)
             m = ~np.isnan(y)
             if not np.any(m):
