@@ -675,6 +675,7 @@ class ParamSpec:
           'number' (one float), 'int' (one whole number >= 1),
           'bool' (yes / no, a checkbox in the panel),
           'choice' (one of `options`, a drop-down in the panel),
+          'words' (comma-separated texts, e.g. parts of file names),
           'int_auto' (whole number >= 1, or empty = the program's setting).
     lo / hi: allowed bounds for every number (exclusive), or None.
     options: the values of a 'choice'.
@@ -1241,6 +1242,16 @@ def top_of_scan(E, I, n_steps=2.0):
     return float(np.mean(y[m])), float(top)
 
 
+def tafel_window_for(file_name, params):
+    """(window, 'UOR' or 'OER') for a file: the UOR window when the file
+    name contains one of params['uor_names'] (e.g. UOS, UOR), else the OER
+    window."""
+    low = (file_name or '').lower()
+    if params.get('window_uor') and any(w.lower() in low for w in params.get('uor_names') or []):
+        return tuple(params['window_uor']), 'UOR'
+    return tuple(params['window']), 'OER'
+
+
 def _br(v):
     return _BR.get(v.params.get('branch') or 'forward', 'fwd')
 
@@ -1263,8 +1274,8 @@ def _act_compute(ctx, v, curve):
                                      branch=v.params.get('branch') or 'forward')
         return {f'act_E_at_{_ekey(x)}mA_{_br(v)}_{curve}': res[x] for x in xs}
     if v.key == 'tafel':
-        b, r2, _n = tafel_fit(c.E, c.I, *v.params['window'],
-                              branch=v.params.get('branch') or 'backward')
+        win, _reaction = tafel_window_for(ctx.file, v.params)
+        b, r2, _n = tafel_fit(c.E, c.I, *win, branch=v.params.get('branch') or 'backward')
         return {f'act_tafel_{_br(v)}_mVdec_{curve}': b, f'act_tafel_{_br(v)}_R2_{curve}': r2}
     if v.key == 'top':
         i_top, e_top = top_of_scan(c.E, c.I)
@@ -1293,7 +1304,8 @@ ACTIVITY = MetricFamily(
                              'value; blank if the scan never gets there.'),
                     'min_run': _MIN_RUN_SPEC}),
         Variant('tafel', 'Tafel slope',
-                params={'window': [1.40, 1.48], 'branch': 'backward'},
+                params={'window': [1.44, 1.49], 'window_uor': [1.40, 1.48],
+                        'uor_names': ['UOS', 'UOR'], 'branch': 'backward'},
                 param_spec={
                     'branch': ParamSpec(
                         'Sweep', 'choice', options=BRANCHES,
@@ -1302,10 +1314,20 @@ ACTIVITY = MetricFamily(
                              'the backward sweep the nickel is already oxidized. Shown in the '
                              'column name (_fwd / _bwd).'),
                     'window': ParamSpec(
-                        'Tafel window (V vs RHE)', 'range',
-                        help='Straight line of E against log10(I) on that sweep here '
-                             '(positive currents only): slope in mV/decade and R^2. A low R^2 '
-                             'means the window is not a Tafel region.')}),
+                        'Tafel window, OER (V vs RHE)', 'range',
+                        help='For measurements without urea. Straight line of E against '
+                             'log10(I) on that sweep here (positive currents only): slope in '
+                             'mV/decade and R^2. A low R^2 means the window is not a Tafel '
+                             'region. Try windows with the Test button.'),
+                    'window_uor': ParamSpec(
+                        'Tafel window, UOR (V vs RHE)', 'range',
+                        help='For measurements with urea (see the next field). UOR and OER '
+                             'have their straight stretches at different potentials.'),
+                    'uor_names': ParamSpec(
+                        'UOR measurements: names containing', 'words',
+                        help='A file whose name contains any of these (comma separated) uses '
+                             'the UOR window; every other file the OER window. Default: UOS, '
+                             'UOR.')}),
         Variant('top', 'Current at the top of the scan'),
     ],
     compute=_act_compute, columns=_act_columns,
@@ -1687,6 +1709,8 @@ def format_param(spec, value):
         return 'yes' if value else 'no'
     if spec.kind == 'choice':
         return str(value)
+    if spec.kind == 'words':
+        return ', '.join(value or [])
     if spec.kind == 'number':
         return f"{float(value):g}"
     if spec.kind == 'int':
@@ -1732,6 +1756,8 @@ def parse_param(spec, text):
         return vals
     if spec.kind == 'bool':
         return text.lower() in ('yes', 'true', '1', 'on')
+    if spec.kind == 'words':
+        return [w.strip() for w in text.replace(';', ',').split(',') if w.strip()]
     if spec.kind == 'choice':
         if text not in spec.options:
             raise ValueError("choose one of: " + ", ".join(spec.options))

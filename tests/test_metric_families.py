@@ -571,6 +571,41 @@ def test_activity_branch_choice():
         raise AssertionError('invalid choice accepted')
 
 
+def two_slope_cycle(n=5001):
+    """Tafel line of 60 mV/dec below 1.44 V and 120 mV/dec above it, on both
+    sweeps (backward half the current)."""
+    half = n // 2
+    E = np.concatenate([np.linspace(1.0, 1.5, half), np.linspace(1.5, 1.0, n - half)])
+    logI = np.where(E < 1.44, (E - 1.40) / 0.06, 0.04 / 0.06 + (E - 1.44) / 0.12) - 3
+    I = 10 ** logI * np.where(np.arange(n) < half, 1.0, 0.5)
+    return mf.Curve(E=E, I=I, t=np.arange(n) * 0.1)
+
+
+def test_tafel_window_by_reaction():
+    p = {'window': [1.44, 1.49], 'window_uor': [1.40, 1.43], 'uor_names': ['UOS', 'UOR']}
+    assert mf.tafel_window_for('Acetate_D_23294_UOS-night_N.mpt', p) == ((1.40, 1.43), 'UOR')
+    assert mf.tafel_window_for('Acetate_C_35689_UAL-UOR-day_A.mpt', p) == ((1.40, 1.43), 'UOR')
+    assert mf.tafel_window_for('Acetate_C_35684_UAL-ACT-night_N.mpt', p) == ((1.44, 1.49), 'OER')
+    assert mf.tafel_window_for('x.mpt', {**p, 'uor_names': []}) == ((1.44, 1.49), 'OER')
+    sel = _act_sel()
+    sel['families']['activity']['variants']['tafel']['params'].update(window_uor=[1.40, 1.43])
+    fam = mf.build_families(sel)
+    out = {}
+    for name in ('Acetate_C_1_UAL-ACT-night_N.mpt', 'Acetate_D_2_UOS-night_N.mpt'):
+        c = two_slope_cycle()
+        ctx = mf.CycleContext(file=name, cycle=1, curves={'raw': c, 'corr': c})
+        out[name] = mf.analyze_cycle(ctx, fam)['act_tafel_bwd_mVdec_raw']
+    assert abs(out['Acetate_C_1_UAL-ACT-night_N.mpt'] - 120) < 0.5     # OER window: upper line
+    assert abs(out['Acetate_D_2_UOS-night_N.mpt'] - 60) < 0.5          # UOR window: lower line
+
+
+def test_words_param():
+    spec = mf.ACTIVITY.variants[1].param_spec['uor_names']
+    assert mf.parse_param(spec, 'UOS, UOR ;urea') == ['UOS', 'UOR', 'urea']
+    assert mf.parse_param(spec, mf.format_param(spec, ['UOS', 'UOR'])) == ['UOS', 'UOR']
+    assert mf.parse_param(spec, '') == []
+
+
 if __name__ == '__main__':
     tests = [f for n, f in sorted(globals().items()) if n.startswith('test_')]
     for f in tests:
