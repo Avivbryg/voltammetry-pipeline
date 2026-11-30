@@ -502,6 +502,52 @@ def test_bool_param_round_trip():
     assert mf.parse_param(spec, mf.format_param(spec, False)) is False
 
 
+# ---- OER / UOR activity ----
+
+def tafel_cycle(b=0.060, i0=0.001, e0=1.40, n=5001):
+    """1.0 -> 1.5 -> 1.0 V; forward current I = i0 * 10^((E - e0) / b) mA
+    (a pure Tafel line), backward half of it."""
+    half = n // 2
+    E = np.concatenate([np.linspace(1.0, 1.5, half), np.linspace(1.5, 1.0, n - half)])
+    fwd = np.arange(n) < half
+    I = i0 * 10 ** ((E - e0) / b) * np.where(fwd, 1.0, 0.5)
+    return mf.Curve(E=E, I=I, t=np.arange(n) * 0.1)
+
+
+def _act_sel():
+    sel = mf.default_selection()
+    sel['families']['activity']['on'] = True
+    return sel
+
+
+def test_activity_off_in_default_and_columns():
+    assert mf.selection_columns(mf.builtin_preset('Default')) == LEGACY_COLUMNS
+    cols = [c for c in mf.selection_columns(_act_sel()) if c.startswith('act_')]
+    assert cols == ['act_E_at_0p01mA_raw', 'act_E_at_0p02mA_raw', 'act_E_at_0p05mA_raw',
+                    'act_tafel_mVdec_raw', 'act_tafel_R2_raw', 'act_I_top_raw', 'act_E_top_raw']
+
+
+def test_activity_on_a_tafel_line():
+    flags, row = _flags(tafel_cycle(), _act_sel())
+    assert abs(row['act_tafel_mVdec_raw'] - 60.0) < 0.01
+    assert row['act_tafel_R2_raw'] > 0.99999
+    assert abs(row['act_E_at_0p01mA_raw'] - 1.46) < 1e-3          # 1.40 + 0.06 * log10(10)
+    assert abs(row['act_E_at_0p02mA_raw'] - (1.40 + 0.06 * np.log10(20))) < 1e-3
+    assert np.isnan(row['act_E_at_0p05mA_raw'])                    # top: 0.046 mA, never 0.05
+    assert abs(row['act_E_top_raw'] - 1.5) < 1e-3
+    assert abs(row['act_I_top_raw'] - 0.001 * 10 ** (0.1 / 0.06)) < 1e-3
+    assert not [f for f in flags if f[0] == 'tafel_fit']
+
+
+def test_tafel_fit_flag_when_not_linear():
+    # a Gaussian peak in the Tafel window is no Tafel line
+    sel = _act_sel()
+    sel['families']['activity']['variants']['tafel']['params']['window'] = [1.38, 1.46]
+    flags, row = _flags(gaussian_cycle(), sel)
+    assert row['act_tafel_R2_raw'] < 0.9
+    assert ('tafel_fit', 'act_tafel_R2_raw') in {(k, c) for k, c, _ in flags}
+
+
 if __name__ == '__main__':
     tests = [f for n, f in sorted(globals().items()) if n.startswith('test_')]
     for f in tests:
