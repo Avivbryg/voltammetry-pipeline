@@ -36,6 +36,11 @@ import matplotlib.colors as mcolors
 import numpy as np
 import pandas as pd
 import itertools
+
+try:
+    import screening as _sc   # is_potential(): difference (mV) or ratio (%)
+except Exception:             # Explorer run from another folder
+    _sc = None
 import pickle
 import textwrap
 
@@ -1081,6 +1086,8 @@ class CVExplorer(tk.Tk):
         ttk.Button(btnrow, text="Clear", command=self.pvc_param_tree.clear_selection).pack(side=tk.LEFT, padx=(6, 0))
         ttk.Button(btnrow, text="★ Toggle favorite", command=self.pvc_param_tree.toggle_favorites_for_selection).pack(side=tk.LEFT, padx=(6, 0))
 
+        self._add_norm_controls(left, "pvc")
+
         self._add_style_controls(left, "pvc", x_is_cycle=True, show_legend=True)
 
         ttk.Button(left, text="Plot", command=self.plot_params_vs_cycles).pack(anchor="w", pady=(6, 0))
@@ -1123,6 +1130,18 @@ class CVExplorer(tk.Tk):
         ).pack(anchor="w", pady=(8, 0))
         ttk.Label(
             left, text="(most extreme value of this parameter among loaded files of the same experiment type)",
+            foreground="#666", wraplength=300
+        ).pack(anchor="w")
+
+        self._add_norm_controls(left, "evc")
+        self.evc_anion_mean_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            left, text="Median per anion (25-75 % band)", variable=self.evc_anion_mean_var,
+            command=self._evc_schedule_replot
+        ).pack(anchor="w", pady=(4, 0))
+        ttk.Label(
+            left, text="(one line per anion: the median of its selected experiments at each "
+                       "cycle; the band holds the middle half of them)",
             foreground="#666", wraplength=300
         ).pack(anchor="w")
 
@@ -1563,6 +1582,69 @@ class CVExplorer(tk.Tk):
                 pass
 
     # ========== SECTION 12: PLOTTING ==========
+    # ---------- self-normalized values (relative to a range of cycles) ----------
+    def _add_norm_controls(self, parent, key):
+        """'Values: absolute / relative to cycles a-b' for a cycle plot."""
+        box = ttk.LabelFrame(parent, text="Values")
+        box.pack(fill=tk.X, pady=(8, 0))
+        norm = tk.StringVar(value="absolute")
+        ref = tk.StringVar(value="50-80")
+        setattr(self, f"{key}_norm_var", norm)
+        setattr(self, f"{key}_ref_var", ref)
+        replot = self._evc_schedule_replot if key == "evc" else (lambda *_: None)
+        ttk.Radiobutton(box, text="absolute", value="absolute", variable=norm,
+                        command=replot).pack(anchor="w", padx=6)
+        row = ttk.Frame(box)
+        row.pack(anchor="w", padx=6, pady=(0, 2))
+        ttk.Radiobutton(row, text="relative to cycles", value="relative", variable=norm,
+                        command=replot).pack(side=tk.LEFT)
+        ent = ttk.Entry(row, textvariable=ref, width=8)
+        ent.pack(side=tk.LEFT, padx=(4, 0))
+        ent.bind("<Return>", lambda e: replot())
+        ttk.Label(box, text="Each experiment against its own median over those cycles: "
+                            "Δ in mV for potentials and widths, % for currents and charges.",
+                  foreground="#666", wraplength=290).pack(anchor="w", padx=6, pady=(0, 4))
+
+    def _norm_settings(self, key):
+        """(mode, (first, last)) of a cycle plot; mode 'absolute' or 'relative'."""
+        mode = getattr(self, f"{key}_norm_var").get()
+        try:
+            a, b = [int(float(v)) for v in
+                    getattr(self, f"{key}_ref_var").get().replace("\u2013", "-").split("-")[:2]]
+            ref = (min(a, b), max(a, b))
+        except Exception:
+            ref = (50, 80)
+        return mode, ref
+
+    @staticmethod
+    def _is_potential(param):
+        if _sc is not None:
+            return _sc.is_potential(param)
+        return infer_unit(param) == "V"
+
+    def _transform(self, param, x, y, mode, ref):
+        """y as plotted: unchanged, or relative to the median over cycles ref."""
+        if mode != "relative":
+            return y
+        m = (x >= ref[0]) & (x <= ref[1]) & np.isfinite(y)
+        if not np.any(m):
+            return np.full_like(y, np.nan, dtype=float)
+        y0 = float(np.median(y[m]))
+        if self._is_potential(param):
+            return (y - y0) * 1000.0
+        if y0 == 0:
+            return np.full_like(y, np.nan, dtype=float)
+        out = 100.0 * y / y0
+        out[np.sign(y) != np.sign(y0)] = np.nan      # a ratio across zero means nothing
+        return out
+
+    def _norm_ylabel(self, param, mode, ref):
+        if mode != "relative":
+            return y_label_for_param(param)
+        if self._is_potential(param):
+            return f"Δ {param} [mV] vs cycles {ref[0]}-{ref[1]}"
+        return f"{param} [% of cycles {ref[0]}-{ref[1]}]"
+
     def plot_params_vs_cycles(self):
         stem = self.pvc_exp_cb.get()
         if not stem or stem not in self.experiments:
@@ -1584,7 +1666,8 @@ class CVExplorer(tk.Tk):
         for p in params:
             if p not in df.columns:
                 continue
-            y = pd.to_numeric(df[p], errors="coerce").values
+            y = pd.to_numeric(df[p], errors="coerce").values.astype(float)
+            y = self._transform(p, x, y, *self._norm_settings("pvc"))
             m = ~np.isnan(y)
             if not np.any(m):
                 continue
@@ -1599,7 +1682,9 @@ class CVExplorer(tk.Tk):
         # Auto title/labels
         self._auto["pvc"]["title"] = exp.label()
         self._auto["pvc"]["xlabel"] = "Cycle"
-        self._auto["pvc"]["ylabel"] = "Value"
+        _mode, _ref = self._norm_settings("pvc")
+        self._auto["pvc"]["ylabel"] = ("Value" if _mode != "relative" else
+                                       f"Δ mV (potentials) / % (others) vs cycles {_ref[0]}-{_ref[1]}")
 
         self._pvc_legend_hl = self.pvc_ax.get_legend_handles_labels()
         self.pvc_ax.grid(True, alpha=0.25)
@@ -1651,7 +1736,7 @@ class CVExplorer(tk.Tk):
             return
         self.plot_experiments_vs_cycles(silent=True)
 
-    def _evc_global_ylim(self, param: str, exp_types=None, pad_frac: float = 0.05):
+    def _evc_global_ylim(self, param: str, exp_types=None, pad_frac: float = 0.05, norm=None):
         """(ymin, ymax) of `param` over all loaded experiments whose experiment type is in
         `exp_types` (None = every experiment), independent of the anion filter and of the
         current selection, plus a small margin. Returns None if there are no finite values.
@@ -1663,6 +1748,8 @@ class CVExplorer(tk.Tk):
             if param not in exp.df.columns:
                 continue
             y = pd.to_numeric(exp.df[param], errors="coerce").to_numpy(dtype=float)
+            if norm is not None:
+                y = self._transform(param, exp.df["cycle"].to_numpy(), y, *norm)
             y = y[np.isfinite(y)]
             if y.size == 0:
                 continue
@@ -1697,6 +1784,9 @@ class CVExplorer(tk.Tk):
         plotted = 0
         plotted_anions = []
         plotted_types = set()
+        norm = self._norm_settings("evc")
+        by_anion = bool(getattr(self, "evc_anion_mean_var", None) and self.evc_anion_mean_var.get())
+        series = {}            # anion -> [pd.Series indexed by cycle]
         for stem in stems:
             exp = self.experiments.get(stem)
             if exp is None:
@@ -1706,7 +1796,8 @@ class CVExplorer(tk.Tk):
                 continue
 
             x = df["cycle"].values.astype(int)
-            y = pd.to_numeric(df[param], errors="coerce").values
+            y = pd.to_numeric(df[param], errors="coerce").values.astype(float)
+            y = self._transform(param, x, y, *norm)
             m = ~np.isnan(y)
             if not np.any(m):
                 continue
@@ -1715,11 +1806,32 @@ class CVExplorer(tk.Tk):
             c = color_map.get(anion, None)
             label = f"{anion} | {stem}" if anion else stem
 
-            self.evc_ax.plot(x[m], y[m], label=label, color=c, alpha=0.95)
+            if by_anion:
+                series.setdefault(anion, []).append(
+                    pd.Series(y[m], index=x[m]).groupby(level=0).mean())
+            else:
+                self.evc_ax.plot(x[m], y[m], label=label, color=c, alpha=0.95)
             plotted += 1
             if anion not in plotted_anions:
                 plotted_anions.append(anion)
             plotted_types.add(getattr(exp, "experimenttype", ""))
+
+        if by_anion:
+            for anion, lst in sorted(series.items()):
+                # sort: experiments starting at different cycles would otherwise
+                # put the extra cycles at the end and draw a line back to them
+                tab = pd.concat(lst, axis=1).sort_index()
+                # median and interquartile band: with 2-6 experiments per anion
+                # one odd electrode must not carry the whole line
+                mid = tab.median(axis=1, skipna=True)
+                lo = tab.quantile(0.25, axis=1)
+                hi = tab.quantile(0.75, axis=1)
+                c = color_map.get(anion, None)
+                self.evc_ax.plot(mid.index, mid.values, color=c, lw=1.8,
+                                 label=f"{anion or 'Unknown'} (n={len(lst)})")
+                if len(lst) > 1:
+                    self.evc_ax.fill_between(mid.index, lo.values, hi.values,
+                                             color=c, alpha=0.18, lw=0)
 
         if plotted == 0:
             if not silent:
@@ -1731,15 +1843,18 @@ class CVExplorer(tk.Tk):
         auto_title = self._evc_auto_title(plotted_anions, plotted_types, param)
         self._auto["evc"]["title"] = auto_title
         self._auto["evc"]["xlabel"] = "Cycle"
-        self._auto["evc"]["ylabel"] = y_label_for_param(param)
+        self._auto["evc"]["ylabel"] = self._norm_ylabel(param, *norm)
 
         if bool(self.evc_fixed_y_var.get()):
-            _ylim = self._evc_global_ylim(param, plotted_types)
+            _ylim = self._evc_global_ylim(param, plotted_types,
+                                          norm=norm if norm[0] == "relative" else None)
             if _ylim is not None:
                 self.evc_ax.set_ylim(*_ylim)
 
         # Legend: one entry per anion (merged), or one entry per experiment
-        if bool(self.evc_legend_by_anion_var.get()):
+        if by_anion:
+            handles, labels = self.evc_ax.get_legend_handles_labels()
+        elif bool(self.evc_legend_by_anion_var.get()):
             handles = [
                 Line2D([0], [0], color=color_map.get(a, "C0"), label=(a if a else "Unknown"))
                 for a in sorted(plotted_anions)
