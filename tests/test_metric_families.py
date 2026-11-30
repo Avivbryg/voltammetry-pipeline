@@ -523,17 +523,19 @@ def _act_sel():
 def test_activity_off_in_default_and_columns():
     assert mf.selection_columns(mf.builtin_preset('Default')) == LEGACY_COLUMNS
     cols = [c for c in mf.selection_columns(_act_sel()) if c.startswith('act_')]
-    assert cols == ['act_E_at_0p01mA_raw', 'act_E_at_0p02mA_raw', 'act_E_at_0p05mA_raw',
-                    'act_tafel_mVdec_raw', 'act_tafel_R2_raw', 'act_I_top_raw', 'act_E_top_raw']
+    assert cols == ['act_E_at_0p01mA_fwd_raw', 'act_E_at_0p02mA_fwd_raw', 'act_E_at_0p05mA_fwd_raw',
+                    'act_tafel_bwd_mVdec_raw', 'act_tafel_bwd_R2_raw',     # Tafel: backward
+                    'act_I_top_raw', 'act_E_top_raw']
 
 
 def test_activity_on_a_tafel_line():
     flags, row = _flags(tafel_cycle(), _act_sel())
-    assert abs(row['act_tafel_mVdec_raw'] - 60.0) < 0.01
-    assert row['act_tafel_R2_raw'] > 0.99999
-    assert abs(row['act_E_at_0p01mA_raw'] - 1.46) < 1e-3          # 1.40 + 0.06 * log10(10)
-    assert abs(row['act_E_at_0p02mA_raw'] - (1.40 + 0.06 * np.log10(20))) < 1e-3
-    assert np.isnan(row['act_E_at_0p05mA_raw'])                    # top: 0.046 mA, never 0.05
+    # backward current is half the forward one: same slope
+    assert abs(row['act_tafel_bwd_mVdec_raw'] - 60.0) < 0.01
+    assert row['act_tafel_bwd_R2_raw'] > 0.99999
+    assert abs(row['act_E_at_0p01mA_fwd_raw'] - 1.46) < 1e-3      # 1.40 + 0.06 * log10(10)
+    assert abs(row['act_E_at_0p02mA_fwd_raw'] - (1.40 + 0.06 * np.log10(20))) < 1e-3
+    assert np.isnan(row['act_E_at_0p05mA_fwd_raw'])                # top: 0.046 mA, never 0.05
     assert abs(row['act_E_top_raw'] - 1.5) < 1e-3
     assert abs(row['act_I_top_raw'] - 0.001 * 10 ** (0.1 / 0.06)) < 1e-3
     assert not [f for f in flags if f[0] == 'tafel_fit']
@@ -542,10 +544,30 @@ def test_activity_on_a_tafel_line():
 def test_tafel_fit_flag_when_not_linear():
     # a Gaussian peak in the Tafel window is no Tafel line
     sel = _act_sel()
-    sel['families']['activity']['variants']['tafel']['params']['window'] = [1.38, 1.46]
+    sel['families']['activity']['variants']['tafel']['params'].update(
+        window=[1.38, 1.46], branch='forward')
     flags, row = _flags(gaussian_cycle(), sel)
-    assert row['act_tafel_R2_raw'] < 0.9
-    assert ('tafel_fit', 'act_tafel_R2_raw') in {(k, c) for k, c, _ in flags}
+    assert row['act_tafel_fwd_R2_raw'] < 0.9
+    assert ('tafel_fit', 'act_tafel_fwd_R2_raw') in {(k, c) for k, c, _ in flags}
+
+
+def test_activity_branch_choice():
+    sel = _act_sel()
+    v = sel['families']['activity']['variants']
+    v['E_at_I']['params']['branch'] = 'backward'
+    v['tafel']['params']['branch'] = 'forward'
+    _, row = _flags(tafel_cycle(), sel)
+    # backward current is half: 0.01 mA needs 0.06 * log10(2) V more
+    assert abs(row['act_E_at_0p01mA_bwd_raw'] - (1.40 + 0.06 * np.log10(20))) < 1e-3
+    assert abs(row['act_tafel_fwd_mVdec_raw'] - 60.0) < 0.01
+    spec = mf.ACTIVITY.variants[1].param_spec['branch']
+    assert mf.parse_param(spec, 'backward') == 'backward'
+    try:
+        mf.parse_param(spec, 'sideways')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('invalid choice accepted')
 
 
 if __name__ == '__main__':
