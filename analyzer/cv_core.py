@@ -289,6 +289,69 @@ def moving_average(y, w):
     return ys
 
 
+# =================== Local cache of parsed files ===================
+# Reading a large EC-Lab file means parsing ~600k text lines (seconds, and
+# more from a network drive such as Google Drive). The parsed arrays are kept
+# in a compressed local file (~1/8 of the source), keyed by the file's path,
+# size and modification time, so a file that changes is read again. The
+# arrays are stored exactly (float64), so results do not change.
+
+CACHE_DIR = os.environ.get('CV_ANALYZER_CACHE') or os.path.join(
+    os.path.expanduser('~'), '.cv_analyzer_cache')
+
+
+def _cache_file(path):
+    import hashlib
+    st = os.stat(path)
+    key = f"{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}"
+    return os.path.join(CACHE_DIR, hashlib.sha1(key.encode('utf-8')).hexdigest() + '.npz')
+
+
+def read_cached(path, use_cache=True):
+    """Like read_mpt, without header and data table: (E, I, t, cyc, meta).
+    Uses / fills the local cache when use_cache is True; any cache problem
+    falls back to reading the file."""
+    if use_cache:
+        try:
+            cf = _cache_file(path)
+            if os.path.exists(cf):
+                z = np.load(cf)
+                return (z['E'], z['I'], z['t'], z['cyc'].astype(int),
+                        {'ocv': bool(z['ocv'])})
+        except Exception:
+            pass
+    _, _, E, I, t, cyc, meta = read_mpt(path)
+    if use_cache:
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            cf = _cache_file(path)
+            tmp = cf + f'.{os.getpid()}.tmp.npz'
+            np.savez_compressed(tmp, E=E, I=I, t=t, cyc=np.asarray(cyc, dtype=np.int64),
+                                ocv=np.array(bool(meta.get('ocv', False))))
+            os.replace(tmp, cf)
+        except Exception:
+            pass
+    return E, I, t, cyc, meta
+
+
+def cache_info():
+    """(number of files, MB) in the local cache."""
+    if not os.path.isdir(CACHE_DIR):
+        return 0, 0.0
+    fs = [os.path.join(CACHE_DIR, f) for f in os.listdir(CACHE_DIR) if f.endswith('.npz')]
+    return len(fs), sum(os.path.getsize(f) for f in fs) / 1e6
+
+
+def clear_cache():
+    n = 0
+    if os.path.isdir(CACHE_DIR):
+        for f in os.listdir(CACHE_DIR):
+            if f.endswith('.npz'):
+                os.remove(os.path.join(CACHE_DIR, f))
+                n += 1
+    return n
+
+
 # =================== Smoothing (pure) ===================
 def smooth_series(y, method, window, poly=2):
     """The program's smoothing: 'None', 'Moving average' or 'Savitzky-Golay'
@@ -442,14 +505,14 @@ def format_cycle_list(nums):
     return ', '.join(out)
 
 
-def analyze_file(path, settings, selection, cycles=None):
+def analyze_file(path, settings, selection, cycles=None, use_cache=False):
     """Analyze the cycles of one file (all, or those in `cycles`).
 
     Returns dict: rows (list of row dicts), columns, flags [(file, cycle,
     check, column, detail)], errors [str], corr_valid (count), and
     missing_cycles (requested but not in the file).
     """
-    _, _, E, I, t, cyc, meta = read_mpt(path)
+    E, I, t, cyc, meta = read_cached(path, use_cache)
     families = mf.build_families(selection)
     smoother = derivative_smoother(settings)
     quality = mf.quality_enabled(selection)

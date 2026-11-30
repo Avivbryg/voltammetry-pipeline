@@ -31,6 +31,12 @@ import pickle
 import textwrap
 import json
 import time
+import sys
+import pickle
+import queue
+import subprocess
+import tempfile
+import threading
 
 # Per-cycle metrics (peaks, charge, onsets, fixed potentials, junction) and
 # the shared numerics. Kept in their own module, without Tk, so the export can
@@ -3151,6 +3157,12 @@ class MetricsDialog(tk.Toplevel):
         self.btn_delete.pack(side='left', padx=(4, 0))
         self.total_label = tk.Label(top, text="", font=('TkDefaultFont', 10, 'bold'))
         self.total_label.pack(side='right')
+        srow = tk.Frame(self)
+        srow.pack(fill='x', padx=10, pady=(0, 6))
+        tk.Button(srow, text="Test sample…", command=self._open_sample_dialog).pack(side='left')
+        self.sample_label = tk.Label(srow, text="", fg=self.GREY, anchor='w')
+        self.sample_label.pack(side='left', padx=(6, 0), fill='x', expand=True)
+        self._update_sample_label()
 
     def _build_body(self):
         body = tk.PanedWindow(self, orient='horizontal', sashwidth=5, sashrelief='raised')
@@ -3489,10 +3501,12 @@ class MetricsDialog(tk.Toplevel):
         if err:
             messagebox.showerror("Test", err, parent=self)
             return
-        files = self._test_files()
+        sample = getattr(self.app, '_test_sample', None)
+        files = list(sample['files']) if sample else self._test_files()
         if not files:
             messagebox.showinfo("Test", "Open a folder with data first (Open Folder in the "
-                                        "main window): the test runs on a few of its files.",
+                                        "main window), or load a test sample (Test sample…): "
+                                        "the test runs on a few of its files.",
                                 parent=self)
             return
         families = mf.build_families(sel)
@@ -3506,16 +3520,22 @@ class MetricsDialog(tk.Toplevel):
         rows, flags, read_errors = [], [], []
         try:
             for p in files:
-                try:
-                    E, I, t, cyc, ocv = self._test_data(p)
-                except Exception as e:
-                    read_errors.append(f"{os.path.basename(p)}: {e}")
-                    continue
-                have = sorted(set(int(c) for c in cyc))
-                pos = np.linspace(0, len(have) - 1, min(self.TEST_CYCLES, len(have)))
-                for c in sorted({have[int(round(i))] for i in pos}):
-                    m = cyc == c
-                    ctx = cv_core.cycle_context(E[m], I[m], t[m], ocv, os.path.basename(p), c,
+                if sample:                      # the loaded sample: only its cycles
+                    f = sample['files'][p]
+                    ocv = f['ocv']
+                    cycles = [(c, *f['data'][c]) for c in sorted(f['data'])]
+                else:                           # the open folder: first, middle, last
+                    try:
+                        E, I, t, cyc, ocv = self._test_data(p)
+                    except Exception as e:
+                        read_errors.append(f"{os.path.basename(p)}: {e}")
+                        continue
+                    have = sorted(set(int(c) for c in cyc))
+                    pos = np.linspace(0, len(have) - 1, min(self.TEST_CYCLES, len(have)))
+                    cycles = [(c, E[cyc == c], I[cyc == c], t[cyc == c])
+                              for c in sorted({have[int(round(i))] for i in pos})]
+                for c, Ec, Ic, tc in cycles:
+                    ctx = cv_core.cycle_context(Ec, Ic, tc, ocv, os.path.basename(p), c,
                                                 settings, sel, smoother=smoother)
                     if ctx is None:
                         continue
@@ -3525,10 +3545,13 @@ class MetricsDialog(tk.Toplevel):
         finally:
             self.config(cursor='')
             self._changed()
+        if sample:
+            read_errors += [f"{os.path.basename(k)}: {v}" for k, v in sample['errors'].items()]
         self._show_test(fam, var, cols, rows, flags, read_errors, len(files),
-                        time.perf_counter() - t0)
+                        time.perf_counter() - t0, sample['description'] if sample else None)
 
-    def _show_test(self, fam, var, cols, rows, flags, read_errors, n_files, secs):
+    def _show_test(self, fam, var, cols, rows, flags, read_errors, n_files, secs,
+                   sample_desc=None):
         w = tk.Toplevel(self)
         w.title(f"Test: {fam.label} > {var.label}")
         w.geometry("900x420")
@@ -3543,8 +3566,9 @@ class MetricsDialog(tk.Toplevel):
         txt.tag_configure('good', foreground=self.OK)
         n = len(rows)
         txt.insert('end', f"{fam.label} > {var.label}\n", 'bold')
-        txt.insert('end', f"{n} cycle(s) from {n_files} file(s) of the open folder (first, "
-                          f"middle and last cycle of each), {secs:.1f} s. Settings as in the "
+        where = (f"the test sample ({sample_desc})" if sample_desc else
+                 f"{n_files} file(s) of the open folder (first, middle and last cycle of each)")
+        txt.insert('end', f"{n} cycle(s) from {where}, {secs:.1f} s. Settings as in the "
                           f"form now (not yet applied); pH, reference and windows from the "
                           f"main window.\n\n")
         for e in read_errors:
@@ -3565,6 +3589,37 @@ class MetricsDialog(tk.Toplevel):
                               + (", ".join(blank[:4]) + (" …" if len(blank) > 4 else "")) + "\n",
                        tag)
         txt.insert('end', "\n")
+
+        # by measurement type (4th field of Anion_Station_Electrode_Meas_Laborant)
+        def meas_of(fname):
+            parts = os.path.splitext(fname)[0].split('_')
+            return parts[3] if len(parts) == 5 else 'other'
+        groups = sorted({meas_of(r['file']) for r in rows})
+        if len(groups) > 1:
+            txt.insert('end', "Filled by measurement type:\n", 'bold')
+            txt.insert('end', f"{'column':<34}" + "".join(f"{g[:16]:>18}" for g in groups) + "\n")
+            for c in cols:
+                cells = []
+                for gname in groups:
+                    v = np.array([r.get(c, np.nan) for r in rows if meas_of(r['file']) == gname],
+                                 dtype=float)
+                    cells.append(f"{int(np.isfinite(v).sum())}/{v.size}")
+                txt.insert('end', f"{c:<34}" + "".join(f"{x:>18}" for x in cells) + "\n")
+            txt.insert('end', "\n")
+
+        # files with the most blanks
+        per_file = {}
+        for r in rows:
+            nb = sum(1 for c in cols if not np.isfinite(float(r.get(c, np.nan))))
+            per_file.setdefault(r['file'], [0, 0])
+            per_file[r['file']][0] += nb
+            per_file[r['file']][1] += len(cols)
+        worst = sorted(((b, t, f) for f, (b, t) in per_file.items() if b), reverse=True)
+        if len(per_file) > 1:
+            txt.insert('end', f"Files with blanks: {len(worst)}/{len(per_file)}", 'bold')
+            txt.insert('end', ("; most: " + ", ".join(f"{f} ({b}/{t})" for b, t, f in worst[:5])
+                               if worst else "") + "\n\n")
+
         if flags:
             txt.insert('end', "Quality warnings on these columns:\n", 'bold')
             by = {}
@@ -3578,6 +3633,16 @@ class MetricsDialog(tk.Toplevel):
         else:
             txt.insert('end', "No quality warnings on these columns.\n", 'good')
         txt.config(state='disabled')
+
+    def _update_sample_label(self):
+        s = getattr(self.app, '_test_sample', None)
+        self.sample_label.config(
+            text=("Test runs on: " + s['description']) if s else
+                 "Test runs on: the first, middle and last cycle of up to 5 files of the open "
+                 "folder. Test sample… to choose the files and cycles.")
+
+    def _open_sample_dialog(self):
+        TestSampleDialog(self, self.app)
 
     # ---------------- presets ----------------
     def _on_preset(self, _event=None):
@@ -3638,6 +3703,194 @@ class MetricsDialog(tk.Toplevel):
         if had_rows:
             messagebox.showinfo("Metrics", "The metric selection changed. The previous results "
                                            "were cleared: run the analysis again.")
+
+
+class TestSampleDialog(tk.Toplevel):
+    """Which files and cycles the Test buttons of the Metrics panel run on.
+
+    The sample is read by analyzer/cv_sample.py in a separate process, on all
+    processor cores, through the local cache of parsed files (the first read
+    of a large file from a network drive is slow; later ones take a fraction
+    of a second). Only the sampled cycles are kept.
+    """
+
+    def __init__(self, metrics, app):
+        super().__init__(metrics)
+        self.metrics, self.app = metrics, app
+        self.title("Test sample")
+        self.geometry("640x520")
+        self.transient(metrics)
+        st = getattr(app, '_test_sample_settings', None) or {}
+        pad = dict(padx=10, pady=(6, 0))
+
+        tk.Label(self, text="Folder", font=('TkDefaultFont', 9, 'bold'), anchor='w').pack(fill='x', **pad)
+        fr = tk.Frame(self); fr.pack(fill='x', padx=10)
+        default_folder = st.get('folder') or (app.open_roots[-1] if getattr(app, 'open_roots', None) else '')
+        self.folder = tk.StringVar(value=default_folder)
+        tk.Entry(fr, textvariable=self.folder).pack(side='left', fill='x', expand=True)
+        tk.Button(fr, text="Browse…", command=self._browse).pack(side='left', padx=(4, 0))
+        fr2 = tk.Frame(self); fr2.pack(fill='x', padx=10, pady=(4, 0))
+        self.recursive = tk.BooleanVar(value=st.get('recursive', True))
+        tk.Checkbutton(fr2, text="include subfolders", variable=self.recursive).pack(side='left')
+        tk.Label(fr2, text="   skip names like").pack(side='left')
+        self.skip = tk.StringVar(value=st.get('skip', ''))
+        tk.Entry(fr2, textvariable=self.skip, width=14).pack(side='left', padx=(4, 0))
+        tk.Label(fr2, text="   only names containing").pack(side='left')
+        self.name = tk.StringVar(value=st.get('name', ''))
+        tk.Entry(fr2, textvariable=self.name, width=14).pack(side='left', padx=(4, 0))
+        tk.Label(self, text="e.g. skip *DEINTER*; only UOS,Cyanate (comma = any of them)",
+                 fg='#666666', anchor='w').pack(fill='x', padx=10)
+
+        tk.Label(self, text="Files", font=('TkDefaultFont', 9, 'bold'), anchor='w').pack(fill='x', **pad)
+        self.files_kind = tk.StringVar(value=st.get('files_kind', 'spread'))
+        self.files_n = tk.StringVar(value=st.get('files_n', '10'))
+        ff = tk.Frame(self); ff.pack(fill='x', padx=10)
+        for val, label in (('all', 'all'), ('spread', 'spread over the folder:'),
+                           ('random', 'random:')):
+            tk.Radiobutton(ff, text=label, value=val, variable=self.files_kind).pack(side='left')
+        tk.Entry(ff, textvariable=self.files_n, width=5).pack(side='left', padx=(2, 0))
+        tk.Label(ff, text="files").pack(side='left', padx=(2, 0))
+
+        tk.Label(self, text="Cycles of each file", font=('TkDefaultFont', 9, 'bold'),
+                 anchor='w').pack(fill='x', **pad)
+        self.cyc_kind = tk.StringVar(value=st.get('cyc_kind', 'fml'))
+        self.cyc_n = tk.StringVar(value=st.get('cyc_n', '3'))
+        self.cyc_list = tk.StringVar(value=st.get('cyc_list', '1-10, 65, 998'))
+        self.cyc_pm = tk.StringVar(value=st.get('cyc_pm', '0'))
+        rows = [('fml', 'first … last, spread:', self.cyc_n, 'cycles'),
+                ('list', 'these cycles:', self.cyc_list, None),
+                ('every', 'every', self.cyc_n, 'th cycle'),
+                ('random', 'random:', self.cyc_n, 'cycles')]
+        for val, label, var, after in rows:
+            r = tk.Frame(self); r.pack(fill='x', padx=10)
+            tk.Radiobutton(r, text=label, value=val, variable=self.cyc_kind).pack(side='left')
+            tk.Entry(r, textvariable=var, width=18 if val == 'list' else 5).pack(side='left')
+            if after:
+                tk.Label(r, text=after).pack(side='left', padx=(2, 0))
+            if val == 'list':
+                tk.Label(r, text="  ±").pack(side='left')
+                tk.Entry(r, textvariable=self.cyc_pm, width=4).pack(side='left')
+        tk.Label(self, text="(the same number box serves first … last, every and random)",
+                 fg='#666666', anchor='w').pack(fill='x', padx=10)
+
+        bot = tk.Frame(self); bot.pack(fill='x', side='bottom', padx=10, pady=10)
+        self.btn_load = tk.Button(bot, text="Load sample", command=self._load)
+        self.btn_load.pack(side='left')
+        tk.Button(bot, text="Use the open folder (default)", command=self._clear).pack(side='left', padx=(6, 0))
+        tk.Button(bot, text="Close", command=self.destroy).pack(side='right')
+        self.progress = ttk.Progressbar(self, mode='determinate')
+        self.progress.pack(fill='x', side='bottom', padx=10)
+        n, mb = cv_core.cache_info()
+        self.status = tk.Label(self, text=f"Local cache: {n} file(s), {mb:.0f} MB "
+                                          f"({cv_core.CACHE_DIR}). The first read of a file "
+                                          f"is slow; later ones are fast.",
+                               fg='#666666', anchor='w', justify='left', wraplength=600)
+        self.status.pack(fill='x', side='bottom', padx=10, pady=(0, 4))
+        self._proc = None
+
+    def _browse(self):
+        d = filedialog.askdirectory(parent=self, initialdir=self.folder.get() or None)
+        if d:
+            self.folder.set(d)
+
+    def _rules(self):
+        fk = self.files_kind.get()
+        files = 'all' if fk == 'all' else f"{fk}:{int(self.files_n.get())}"
+        ck = self.cyc_kind.get()
+        if ck == 'list':
+            cycles = 'list:' + self.cyc_list.get().replace(' ', '')
+            cv_core.parse_cycle_list(self.cyc_list.get())           # validates
+        else:
+            cycles = f"{ck}:{int(self.cyc_n.get())}"
+        return files, cycles, int(self.cyc_pm.get() or 0)
+
+    def _remember(self):
+        self.app._test_sample_settings = {
+            'folder': self.folder.get(), 'recursive': self.recursive.get(),
+            'skip': self.skip.get(), 'name': self.name.get(),
+            'files_kind': self.files_kind.get(), 'files_n': self.files_n.get(),
+            'cyc_kind': self.cyc_kind.get(), 'cyc_n': self.cyc_n.get(),
+            'cyc_list': self.cyc_list.get(), 'cyc_pm': self.cyc_pm.get()}
+
+    def _load(self):
+        folder = self.folder.get().strip()
+        if not os.path.isdir(folder):
+            messagebox.showerror("Test sample", "Choose a folder.", parent=self)
+            return
+        try:
+            files, cycles, pm = self._rules()
+        except Exception:
+            messagebox.showerror("Test sample", "Check the numbers (files, cycles, ±).",
+                                 parent=self)
+            return
+        self._remember()
+        self._out = os.path.join(tempfile.gettempdir(), f"cv_test_sample_{os.getpid()}.pkl")
+        cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                            'cv_sample.py'),
+               folder, '--out', self._out, '--files', files, '--cycles', cycles,
+               '--pm', str(pm), '--name', self.name.get()]
+        for pat in [x.strip() for x in self.skip.get().split(',') if x.strip()]:
+            cmd += ['--skip', pat]
+        if not self.recursive.get():
+            cmd.append('--top-only')
+        self._q = queue.Queue()
+        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True, creationflags=flags)
+        threading.Thread(target=self._reader, daemon=True).start()
+        self.btn_load.config(state='disabled')
+        self.status.config(text="Reading… (files not in the local cache yet are slow, "
+                                "especially from a network drive)", fg='#0a4d8c')
+        self.after(200, self._poll)
+
+    def _reader(self):
+        for line in self._proc.stdout:
+            self._q.put(line.rstrip())
+        self._q.put(None)
+
+    def _poll(self):
+        done = False
+        while not self._q.empty():
+            line = self._q.get()
+            if line is None:
+                done = True
+            elif line.startswith('PROGRESS'):
+                _, d, n = line.split()
+                self.progress.config(maximum=int(n), value=int(d))
+                self.status.config(text=f"Reading… {d}/{n} files")
+            elif line.startswith('DONE'):
+                self._last = line[5:]
+        if not done:
+            self.after(200, self._poll)
+            return
+        self.btn_load.config(state='normal')
+        try:
+            with open(self._out, 'rb') as fh:
+                sample = pickle.load(fh)
+            os.remove(self._out)
+        except Exception as e:
+            self.status.config(text=f"Could not load the sample: {e}", fg='#b00020')
+            return
+        if not sample['files']:
+            self.status.config(text="No file matched (check the folder, names, skip).",
+                               fg='#b00020')
+            return
+        self.app._test_sample = sample
+        self.metrics._update_sample_label()
+        err = f"; {len(sample['errors'])} file(s) could not be read" if sample['errors'] else ""
+        self.status.config(text=f"Loaded: {sample['description']} in "
+                                f"{sample.get('seconds', 0):.1f} s{err}. The Test buttons "
+                                f"now run on it.", fg='#0a7d33')
+
+    def _clear(self):
+        self.app._test_sample = None
+        self.metrics._update_sample_label()
+        self.status.config(text="Test runs on the open folder again.", fg='#666666')
+
+    def destroy(self):
+        if self._proc is not None and self._proc.poll() is None:
+            self._proc.terminate()
+        super().destroy()
 
 
 class ParamHelpWindow(tk.Toplevel):

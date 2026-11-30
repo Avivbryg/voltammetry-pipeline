@@ -19,6 +19,8 @@ record, ready for CV Explorer.
 --force      analyze again even if an up-to-date result exists
 --top-only   only the files directly in the source folder, not in subfolders
 --skip PAT   leave out files whose name matches PAT ("*DEINTER*"); repeatable
+--no-cache   do not use the local cache of parsed files (~/.cv_analyzer_cache;
+             a file read once is read from there next time, much faster)
 
 Output folder:
   <name>.csv, <name>.settings.json   one pair per experiment. <name> follows
@@ -224,7 +226,8 @@ def _up_to_date(csv_path, fp):
     return rec if rec.get('batch_fingerprint') == json.loads(json.dumps(fp)) else None
 
 
-def run_one(path, out_csv, meta, settings, selection, preset, cycles, force, run_id=''):
+def run_one(path, out_csv, meta, settings, selection, preset, cycles, force, run_id='',
+            use_cache=True):
     """Analyze one file and write its CSV and settings record. An earlier
     result is moved to _previous first. Returns a summary dict; never raises."""
     t0 = time.perf_counter()
@@ -240,7 +243,7 @@ def run_one(path, out_csv, meta, settings, selection, preset, cycles, force, run
                            errors=len(old.get('metric_errors', [])),
                            missing_cycles=old.get('missing_cycles', ''))
             return summary
-        res = cv_core.analyze_file(path, settings, selection, cycles)
+        res = cv_core.analyze_file(path, settings, selection, cycles, use_cache=use_cache)
         summary['previous'] = archive_previous(out_csv)
         cv_core.write_rows_csv(out_csv, res['columns'], res['rows'])
         rec = mf.settings_record(selection, preset, settings, res['columns'],
@@ -267,7 +270,7 @@ def run_one(path, out_csv, meta, settings, selection, preset, cycles, force, run
 
 def run_batch(sources, out_dir, settings=None, selection=None, preset='Default',
               cycles=None, workers=None, force=False, progress=None, recursive=True,
-              skip=()):
+              skip=(), use_cache=True):
     """Analyze every CV file under `sources` into `out_dir`. `progress(done,
     total, summary)` is called after each file. Returns the list of
     summaries (also written to _batch/experiments.csv)."""
@@ -283,14 +286,15 @@ def run_batch(sources, out_dir, settings=None, selection=None, preset='Default',
     summaries = []
     if workers == 1 or len(jobs) <= 1:
         for i, (p, o, m) in enumerate(jobs):
-            s = run_one(p, o, m, settings, selection, preset, cycles, force, run_id)
+            s = run_one(p, o, m, settings, selection, preset, cycles, force, run_id,
+                        use_cache)
             summaries.append(s)
             if progress:
                 progress(i + 1, len(jobs), s)
     else:
         with ProcessPoolExecutor(max_workers=workers) as ex:
             futs = [ex.submit(run_one, p, o, m, settings, selection, preset, cycles, force,
-                              run_id) for p, o, m in jobs]
+                              run_id, use_cache) for p, o, m in jobs]
             for i, f in enumerate(as_completed(futs)):
                 s = f.result()
                 summaries.append(s)
@@ -419,6 +423,8 @@ def main(argv=None):
     ap.add_argument('--preset', default='Default')
     ap.add_argument('--workers', type=int, default=0, help='parallel processes (default: cores - 1)')
     ap.add_argument('--force', action='store_true')
+    ap.add_argument('--no-cache', action='store_true',
+                    help='do not use / fill the local cache of parsed files')
     ap.add_argument('--skip', action='append', default=[], metavar='PATTERN',
                     help='leave out files whose name matches, e.g. "*DEINTER*" (repeatable)')
     ap.add_argument('--top-only', action='store_true',
@@ -446,7 +452,7 @@ def main(argv=None):
 
     res = run_batch(a.sources, a.out, settings, selection, preset, cycles,
                     a.workers or None, a.force, progress, recursive=not a.top_only,
-                    skip=a.skip)
+                    skip=a.skip, use_cache=not a.no_cache)
     n_rows = sum(s['rows'] for s in res)
     failed = [s for s in res if s['status'].startswith('FAILED')]
     bdir = os.path.join(a.out, BATCH_DIR)
