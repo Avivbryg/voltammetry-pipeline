@@ -35,6 +35,7 @@ CV Analyzer turns that into a repeatable workflow, the first stage of a pipeline
 - **Currents at fixed potentials**: forward, backward and forward-minus-backward currents at set potentials.
 - **Metrics panel and presets**: **Metrics…** in the analysis tab chooses which parameter families and variants are computed (peaks, charge, onset, fixed potentials, junction), on the raw and/or corrected curve, and with which values: the onset percentiles and k values, the list of potentials, the junction range. The choice can be saved as a named preset. *Default* reproduces the full set used so far, and *Quick* exports only peaks, charge and three potentials.
 - **Plausibility checks**: after every run, the report lists values that look wrong (a peak at the edge of its window, a peak charge with the wrong sign, an OER correction that reverses the charge, a potential the scan does not reach, and more), with the cycles concerned and what to change. Those cycles are shaded in the table. No value is changed; flag columns can be added to the export.
+- **Test before you run**: every parameter in the Metrics panel has a **Test** button that runs only that parameter, with the values in the form, on a sample: by default a few cycles of the open folder, or a sample chosen under **Test sample…** (all or some files of any folder, filtered by name; first … last, a list of cycles ± n, every k-th or random cycles). It shows how often the value comes out blank, its range, the blank cycles, the result by measurement type and the quality warnings.
 - **Analysis report**: statistics for every parameter (n, missing values, mean, std, variance), with missing values flagged.
 - **Batch processing**: *Find unanalyzed…* steps through every file without an export yet.
 - **Overlay window**: plots the same cycle from many files on a common Y axis, matched by name (for example by anion and measurement type). It is built for features that resist a fixed definition, such as onsets, where comparing the curves themselves tells more than a number.
@@ -113,6 +114,7 @@ python analyzer/cv_batch.py "path/to/experiments" --out screening --cycles "10,1
 - Output names follow CV Explorer's `Anion_Station_Electrode_Measurement_Laborant` pattern, guessed from the file **and folder** names.
 - A file whose result is up to date (same source file, selection, settings, cycles and version) is skipped. **A result that a new run replaces is moved to `_previous/<time of that run>/`, never deleted.** Source files are only read.
 - The result is identical to the program's export (`tests/compare_batch.py`).
+- Parsed files are kept in a local cache (`~/.cv_analyzer_cache`, about 1/8 of the source size, exact values). A large file from a network drive takes seconds to read the first time and a fraction of a second after that; a file that changes is read again. `--no-cache` turns it off.
 
 Output folder (CV Explorer loads only the top level, so `_batch` and `_previous` never appear there as experiments):
 
