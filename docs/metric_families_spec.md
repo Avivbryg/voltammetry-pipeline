@@ -1,6 +1,6 @@
 # Metric families: spec for the next CV Analyzer upgrade
 
-Status: steps 1-3 done (refactor; Metrics panel, presets, settings record; all planned families: onset definitions, capacitive current, peak integration, E½ and FWHM, OER/UOR activity, quality checks). Step 4 (Explorer reads the families) planned. Written as the starting point for the work in Claude Code.
+Status: steps 1-4 done (refactor; Metrics panel, presets, settings record; all planned families; CV Explorer builds its parameter tree from the column names, with units, and reads the settings records). Written as the starting point for the work in Claude Code.
 
 ## Goal
 
