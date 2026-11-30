@@ -1470,12 +1470,27 @@ class CVExplorer(tk.Tk):
             f"Auto-loaded {len(paths)} file(s) from last folder: {folder}"
         )
 
+    # Columns of CV Analyzer's combined table (_batch/all_cycles.csv) that
+    # describe the experiment rather than measure something.
+    COMBINED_META = ("experiment", "anion", "station", "electrode", "meas", "laborant")
+
     def _load_paths(self, paths: list):
         loaded = 0
         skipped = 0
+        not_data = []
+        combined = []
         for p in paths:
             try:
                 df = safe_read_csv(p)
+                if "cycle" not in df.columns:
+                    # a list or report (e.g. _batch/experiments.csv), not cycle data
+                    not_data.append(os.path.basename(p))
+                    continue
+                if "experiment" in df.columns and "anion" in df.columns:
+                    n = self._load_combined(p, df)
+                    loaded += n
+                    combined.append(f"{os.path.basename(p)}: {n} experiments")
+                    continue
                 exp = Experiment(p, df)
                 self.experiments[exp.stem] = exp
                 loaded += 1
@@ -1483,8 +1498,41 @@ class CVExplorer(tk.Tk):
                 skipped += 1
                 print(f"[WARN] Failed to load {p}: {e}")
 
-        self.status_var.set(f"Loaded {loaded} file(s), skipped {skipped}. Total experiments: {len(self.experiments)}")
+        msg = f"Loaded {loaded} experiment(s), skipped {skipped}."
+        if combined:
+            msg += " Combined table split: " + "; ".join(combined) + "."
+        if not_data:
+            msg += f" Not cycle data (no 'cycle' column), left out: {', '.join(not_data)}."
+        self.status_var.set(msg + f" Total experiments: {len(self.experiments)}")
         self._refresh_filters_and_lists()
+
+    def _load_combined(self, path: str, df: pd.DataFrame) -> int:
+        """Split CV Analyzer's combined table (one row per cycle of every
+        experiment, the experiment's details in the first columns) back into
+        experiments. The details come from the experiment name when it follows
+        the Anion_Station_Electrode_Measurement_Laborant pattern, else from
+        the columns. Each experiment finds its settings record next to its own
+        CSV (the folder above _batch)."""
+        base = os.path.dirname(os.path.abspath(path))
+        if os.path.basename(base) == "_batch":
+            base = os.path.dirname(base)
+        meta_cols = [c for c in self.COMBINED_META if c in df.columns]
+        n = 0
+        for name, sub in df.groupby("experiment", sort=False):
+            name = str(name)
+            data = sub.drop(columns=meta_cols).reset_index(drop=True)
+            exp = Experiment(os.path.join(base, f"{name}.csv"), data)
+            if exp.meta.get("anion") == "Unknown":
+                first = sub.iloc[0]
+                for col, key in (("anion", "anion"), ("station", "station"),
+                                 ("electrode", "electrode"), ("meas", "experimenttype"),
+                                 ("laborant", "operator")):
+                    v = first.get(col)
+                    if v is not None and not (isinstance(v, float) and np.isnan(v)) and str(v):
+                        exp.meta[key] = str(v)
+            self.experiments[exp.stem] = exp
+            n += 1
+        return n
 
     def clear_all(self):
         self.experiments.clear()
