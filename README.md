@@ -94,7 +94,7 @@ The lists are saved in `~/.cv_overlay_settings.json`. The defaults (`ACT-night`,
 
 ### Batch run: a whole folder in parallel
 
-For many experiments, `analyzer/cv_batch.py` analyzes every CV file under a folder without the window, on all processor cores, and writes one CSV per experiment with its settings record, ready for CV Explorer:
+For many experiments, **Batch…** in the analysis tab (next to Metrics…) analyzes a whole folder with the current Metrics selection and the main window's settings (pH, reference, windows, smoothing), on all processor cores, with no dialog per file: **Check first** for the preflight report, then **Run**, with a progress bar and the log. The same runs from the command line with `analyzer/cv_batch.py`, which writes one CSV per experiment with its settings record, ready for CV Explorer:
 
 ```bash
 python analyzer/cv_batch.py "path/to/experiments" --out "path/to/results" --check     # first: do the settings fit?
