@@ -3014,6 +3014,24 @@ PARAM_HELP = [
      "חוזר בחיזור. עם אוריאה הזרם נשאר אנודי בחלק מהסריקה אחורה, ולכן Qc חיובי פירושו שהחלון "
      "הקתודי נכנס לאזור הזה: יש לצמצם את החלון לפיק החיזור."),
 
+    ('section', "OER / UOR activity (Metrics…)", "פעילות OER / UOR ‏(Metrics…)"),
+    ('act_E_at_<I>mA_raw  (e.g. act_E_at_0p01mA_raw)',
+     "The first potential on the rising branch where the current reaches a set value: the "
+     "usual way to compare activity (lower = more active). Blank if the scan never gets there.",
+     "הפוטנציאל הראשון בענף העולה שבו הזרם מגיע לערך קבוע: הדרך המקובלת להשוות פעילות (נמוך "
+     "יותר = פעיל יותר). ריק אם הסריקה לא מגיעה לזרם הזה."),
+    ('act_tafel_mVdec_raw, act_tafel_R2_raw',
+     "Tafel slope: a straight line of E against log10(I) on the rising branch inside the Tafel "
+     "window (default 1.40-1.48 V), in mV per decade, with its R². A low R² means the window "
+     "is not a Tafel region (quality warning below 0.9).",
+     "שיפוע Tafel: קו ישר של E מול log10(I) בענף העולה בתוך חלון Tafel (ברירת מחדל 1.40-1.48 V), "
+     "ב-mV לדקדה, עם R². ‏R² נמוך פירושו שהחלון אינו אזור Tafel (אזהרת איכות מתחת ל-0.9)."),
+    ('act_I_top_raw, act_E_top_raw',
+     "The current at the highest potential reached, and that potential: a value even when the "
+     "scan stops short of a fixed potential.",
+     "הזרם בפוטנציאל הגבוה ביותר שהושג, והפוטנציאל עצמו: ערך גם כשהסריקה לא מגיעה לפוטנציאל "
+     "קבוע מסוים."),
+
     ('section', "Quality checks", "בדיקות איכות"),
     ('', "After every run the values are checked for plausibility, and the report lists "
          "the problems near the top, with the cycles and what to change: a peak at the edge "

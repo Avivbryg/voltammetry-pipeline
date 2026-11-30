@@ -1157,6 +1157,116 @@ INTEGRATION = MetricFamily(
     default_on=False)
 
 
+# ---- OER / UOR activity ----
+#
+# Activity on the rising branch toward the top of the scan, the usual ways
+# catalysts are compared: the potential needed for a set current (the
+# inverse of "current at a fixed potential"), the Tafel slope, and the
+# current at the highest potential reached (so a scan that stops short of a
+# fixed potential still gives a value).
+
+def potentials_at_currents(E, I, currents_mA, min_run=1):
+    """{current: first E on the rising branch where I >= current}, the whole
+    branch (no window). Blank if never reached, or already at the start."""
+    E = np.asarray(E, dtype=float)
+    fin = E[np.isfinite(E)]
+    if fin.size < 5:
+        return {x: np.nan for x in currents_mA}
+    return onset_absolute(E, I, float(fin.min()), float(fin.max()), currents_mA, min_run)
+
+
+def tafel_fit(E, I, lo, hi, min_points=5):
+    """Straight line E = a + b*log10(I) through the rising-branch points in
+    [lo, hi] with I > 0. Returns (b in mV/decade, R^2, n points)."""
+    Ew, Iw = forward_window(E, I, lo, hi)
+    m = Iw > 0
+    Ew, Iw = Ew[m], Iw[m]
+    if Ew.size < min_points:
+        return np.nan, np.nan, int(Ew.size)
+    x = np.log10(Iw)
+    if np.ptp(x) <= 0:
+        return np.nan, np.nan, int(Ew.size)
+    b, a = np.polyfit(x, Ew, 1)
+    pred = a + b * x
+    ss_res = float(np.sum((Ew - pred) ** 2))
+    ss_tot = float(np.sum((Ew - Ew.mean()) ** 2))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else np.nan
+    return float(b * 1000.0), r2, int(Ew.size)
+
+
+def top_of_scan(E, I, n_steps=2.0):
+    """(I, E) at the highest potential of the rising branch: the mean of the
+    points within n_steps potential steps of the top."""
+    E = np.asarray(E, dtype=float)
+    I = np.asarray(I, dtype=float)
+    idx = forward_indices(E) if np.any(np.isfinite(E)) else np.array([], dtype=int)
+    if idx.size < 3:
+        return np.nan, np.nan
+    e, y = E[idx], I[idx]
+    ok = np.isfinite(e) & np.isfinite(y)
+    e, y = e[ok], y[ok]
+    if e.size < 3:
+        return np.nan, np.nan
+    step = np.median(np.abs(np.diff(e))) or 1e-3
+    top = e.max()
+    m = e >= top - n_steps * step
+    return float(np.mean(y[m])), float(top)
+
+
+def _act_columns(v, curve):
+    if v.key == 'E_at_I':
+        return [f'act_E_at_{_ekey(x)}mA_{curve}' for x in v.params['currents_mA']]
+    if v.key == 'tafel':
+        return [f'act_tafel_mVdec_{curve}', f'act_tafel_R2_{curve}']
+    if v.key == 'top':
+        return [f'act_I_top_{curve}', f'act_E_top_{curve}']
+    raise KeyError(v.key)
+
+
+def _act_compute(ctx, v, curve):
+    c = ctx.curve(curve)
+    if v.key == 'E_at_I':
+        xs = v.params['currents_mA']
+        res = potentials_at_currents(c.E, c.I, xs, min_run=_min_run(ctx, v))
+        return {f'act_E_at_{_ekey(x)}mA_{curve}': res[x] for x in xs}
+    if v.key == 'tafel':
+        b, r2, _n = tafel_fit(c.E, c.I, *v.params['window'])
+        return {f'act_tafel_mVdec_{curve}': b, f'act_tafel_R2_{curve}': r2}
+    if v.key == 'top':
+        i_top, e_top = top_of_scan(c.E, c.I)
+        return {f'act_I_top_{curve}': i_top, f'act_E_top_{curve}': e_top}
+    raise KeyError(v.key)
+
+
+ACTIVITY = MetricFamily(
+    key='activity', label='OER / UOR activity',
+    description='Activity toward the top of the scan on the rising branch: the potential '
+                'needed for a set current, the Tafel slope with its R^2, and the current at the '
+                'highest potential reached.',
+    curves=('raw',),
+    variants=[
+        Variant('E_at_I', 'Potential at a set current',
+                params={'currents_mA': [0.01, 0.02, 0.05], 'min_run': None},
+                param_spec={
+                    'currents_mA': ParamSpec(
+                        'Currents (mA)', 'numbers',
+                        help='First potential on the rising branch where the current reaches '
+                             'each value: the usual way to compare activity. One column per '
+                             'value; blank if the scan never gets there.'),
+                    'min_run': _MIN_RUN_SPEC}),
+        Variant('tafel', 'Tafel slope',
+                params={'window': [1.40, 1.48]},
+                param_spec={'window': ParamSpec(
+                    'Tafel window (V vs RHE)', 'range',
+                    help='Straight line of E against log10(I) on the rising branch here '
+                         '(positive currents only): slope in mV/decade and R^2. A low R^2 '
+                         'means the window is not a Tafel region.')}),
+        Variant('top', 'Current at the top of the scan'),
+    ],
+    compute=_act_compute, columns=_act_columns,
+    default_on=False)
+
+
 # ---- Quality: plausibility checks ----
 #
 # The checks only warn: they never change or remove a value. Each warning
@@ -1199,6 +1309,10 @@ CHECKS = {
     'few_points': (
         "Too few points in a window",
         "The window is narrow for the potential step of the data: widen it."),
+    'tafel_fit': (
+        "Tafel fit is not a straight line",
+        "E against log I is not linear in the Tafel window (R^2 below 0.9): move or narrow "
+        "the window (Metrics… > OER / UOR activity)."),
 }
 CHECK_KEYS = list(CHECKS)
 
@@ -1255,6 +1369,11 @@ def plausibility_checks(ctx, row, qcqa_max=1.5, min_points=10):
             if Et < e0 or Et > e1:
                 ctx.flag('target_outside', col[len('raw_I_fwd_'):].replace('p', '.') + ' V',
                          f"scan reaches {e0:.4f}-{e1:.4f} V")
+
+    # Tafel fits that are not straight lines
+    for col, val in row.items():
+        if isinstance(col, str) and col.startswith('act_tafel_R2_') and fin(val) and val < 0.9:
+            ctx.flag('tafel_fit', col, f"R^2 = {val:.2f}")
 
     # windows with too few points (raw curve), for the families that use them
     if raw is not None and len(raw.E):
@@ -1340,7 +1459,8 @@ def quality_enabled(sel):
 
 # Display and export order.
 # QUALITY last: its checks read the values of all the others.
-METRIC_FAMILIES = [PEAKS, CHARGE, ONSET, FIXED_E, JUNCTION, CAPACITIVE, INTEGRATION, QUALITY]
+METRIC_FAMILIES = [PEAKS, CHARGE, ONSET, FIXED_E, JUNCTION, CAPACITIVE, INTEGRATION, ACTIVITY,
+                   QUALITY]
 
 ID_COLUMNS = ['file', 'cycle']
 
