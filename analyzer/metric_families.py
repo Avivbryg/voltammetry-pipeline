@@ -976,7 +976,7 @@ ONSET = MetricFamily(
                     'min_run': _MIN_RUN_SPEC,
                     'window': _WINDOW_SPEC}),
         Variant('abs', 'Absolute current threshold', default_on=False,
-                params={'thresholds_mA': [0.05, 0.1, 0.2], 'min_run': None, 'window': None},
+                params={'thresholds_mA': [0.005, 0.01, 0.02], 'min_run': None, 'window': None},
                 param_spec={
                     'thresholds_mA': ParamSpec(
                         'Thresholds (mA)', 'numbers',
