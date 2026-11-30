@@ -3233,15 +3233,26 @@ class MetricsDialog(tk.Toplevel):
 
     def _build_card(self, parent, fam, var):
         vv = self.vars[(fam.key, var.key, 'on')] = tk.BooleanVar(value=True)
-        cb = tk.Checkbutton(parent, text=var.label, variable=vv, command=self._changed,
-                            font=('TkDefaultFont', 9, 'bold'), anchor='w')
+        test = lambda f=fam, v=var: self._test_variant(f, v)
         if not var.param_spec:
-            # nothing to set: a plain checkbox, no card
-            cb.pack(fill='x', padx=(16, 12), pady=(2, 0))
+            # nothing to set: a plain checkbox (and its Test button), no card
+            row = tk.Frame(parent)
+            row.pack(fill='x', padx=(16, 12), pady=(2, 0))
+            cb = tk.Checkbutton(row, text=var.label, variable=vv, command=self._changed,
+                                font=('TkDefaultFont', 9, 'bold'), anchor='w')
+            cb.pack(side='left')
+            tk.Button(row, text="Test", command=test, padx=6, pady=0).pack(side='right')
             self.cards[(fam.key, var.key)] = (None, cb, [])
             return [cb]
+        cb = tk.Checkbutton(parent, text=var.label, variable=vv, command=self._changed,
+                            font=('TkDefaultFont', 9, 'bold'), anchor='w')
         card = tk.LabelFrame(parent, labelwidget=cb, padx=8, pady=4)
         card.pack(fill='x', padx=12, pady=(4, 2))
+        top = tk.Frame(card)
+        top.pack(fill='x')
+        tk.Button(top, text="Test", command=test, padx=6, pady=0).pack(side='right')
+        tk.Label(top, text="Test: run only this on a few cycles of the open files",
+                 fg=self.GREY, font=('TkDefaultFont', 8)).pack(side='right', padx=(0, 6))
         inner_widgets = []
         for name, spec in var.param_spec.items():
             row = tk.Frame(card); row.pack(fill='x', pady=(2, 0))
@@ -3414,6 +3425,159 @@ class MetricsDialog(tk.Toplevel):
         self.status.config(text=f"Preset: {self.preset_name}{mod}", fg=self.GREY)
         self.total_label.config(text=f"{n} columns in total", fg=self.OK if n else self.ERR)
         self.btn_apply.config(state='normal' if n else 'disabled')
+
+    # ---------------- Test: one variant on a sample ----------------
+    TEST_FILES = 5        # files from the open folder, spread over it
+    TEST_CYCLES = 3       # cycles per file: first, middle, last
+
+    def _test_settings(self):
+        """The main window's analysis settings (pH, reference, windows, smoothing)."""
+        a = self.app
+        try:
+            pH = float(a.ph_var.get())
+        except Exception:
+            pH = 14.0
+        try:
+            windows = ((float(a.an_low.get()), float(a.an_high.get())),
+                       (float(a.cath_low.get()), float(a.cath_high.get())))
+        except Exception:
+            windows = ((1.35, 1.50), (1.25, 1.40))
+        return a._run_settings_snapshot(pH, windows)
+
+    def _test_files(self):
+        paths = list(dict.fromkeys(list(self.app.file_nodes.values()) + list(self.app.files)))
+        paths = [p for p in paths if p and os.path.isfile(p)]
+        if len(paths) <= self.TEST_FILES:
+            return paths
+        pos = np.linspace(0, len(paths) - 1, self.TEST_FILES).round().astype(int)
+        return [paths[i] for i in sorted(set(pos))]
+
+    def _test_data(self, path):
+        """(E, I, t, cyc, ocv) of a file: the program's cache, else read once
+        and kept for later tests."""
+        if path in self.app.cache:
+            d = self.app.cache[path]
+            return d['E'], d['I'], d['t'], d['cyc'], d.get('ocv', False)
+        store = self.app.__dict__.setdefault('_test_data_cache', {})
+        if path not in store:
+            _, _, E, I, t, cyc, meta = read_mpt(path)
+            store[path] = (E, I, t, cyc, meta.get('ocv', False))
+        return store[path]
+
+    def _test_selection(self, fam, var):
+        """The form's selection with only this family and variant on (and the
+        plausibility checks, for the warnings), or (None, error)."""
+        sel, errors = self._read()
+        errs = [m for k, m in errors.items()
+                if k[0] == fam.key and (len(k) == 1 or k[1] == var.key)]
+        if errs:
+            return None, errs[0]
+        t = mf.normalize_selection(sel)
+        for fk, f in t['families'].items():
+            f['on'] = fk in (fam.key, 'quality')
+            for vk, v in f['variants'].items():
+                if fk == fam.key:
+                    v['on'] = vk == var.key
+                elif fk == 'quality':
+                    v['on'] = vk == 'checks'
+        if not t['families'][fam.key]['curves']:
+            return None, f"{fam.label}: tick at least one curve"
+        return t, None
+
+    def _test_variant(self, fam, var):
+        sel, err = self._test_selection(fam, var)
+        if err:
+            messagebox.showerror("Test", err, parent=self)
+            return
+        files = self._test_files()
+        if not files:
+            messagebox.showinfo("Test", "Open a folder with data first (Open Folder in the "
+                                        "main window): the test runs on a few of its files.",
+                                parent=self)
+            return
+        families = mf.build_families(sel)
+        cols = [c for c in mf.all_columns(families) if c not in mf.ID_COLUMNS]
+        settings = self._test_settings()
+        smoother = lambda y: self.app._maybe_smooth(y, for_what='derivatives')
+        self.config(cursor='watch')
+        self.status.config(text=f"Testing {var.label} on {len(files)} file(s)…", fg=self.GREY)
+        self.update()
+        t0 = time.perf_counter()
+        rows, flags, read_errors = [], [], []
+        try:
+            for p in files:
+                try:
+                    E, I, t, cyc, ocv = self._test_data(p)
+                except Exception as e:
+                    read_errors.append(f"{os.path.basename(p)}: {e}")
+                    continue
+                have = sorted(set(int(c) for c in cyc))
+                pos = np.linspace(0, len(have) - 1, min(self.TEST_CYCLES, len(have)))
+                for c in sorted({have[int(round(i))] for i in pos}):
+                    m = cyc == c
+                    ctx = cv_core.cycle_context(E[m], I[m], t[m], ocv, os.path.basename(p), c,
+                                                settings, sel, smoother=smoother)
+                    if ctx is None:
+                        continue
+                    rows.append(mf.analyze_cycle(ctx, families))
+                    flags += [(ctx.file, c, k, s, d) for k, s, d in ctx.flags
+                              if s in cols or k == 'few_points']
+        finally:
+            self.config(cursor='')
+            self._changed()
+        self._show_test(fam, var, cols, rows, flags, read_errors, len(files),
+                        time.perf_counter() - t0)
+
+    def _show_test(self, fam, var, cols, rows, flags, read_errors, n_files, secs):
+        w = tk.Toplevel(self)
+        w.title(f"Test: {fam.label} > {var.label}")
+        w.geometry("900x420")
+        w.transient(self)
+        txt = tk.Text(w, wrap='none', font=('Consolas', 9), padx=8, pady=6)
+        sb = tk.Scrollbar(w, orient='vertical', command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        txt.pack(fill='both', expand=True)
+        txt.tag_configure('bold', font=('Consolas', 9, 'bold'))
+        txt.tag_configure('bad', foreground=self.ERR)
+        txt.tag_configure('good', foreground=self.OK)
+        n = len(rows)
+        txt.insert('end', f"{fam.label} > {var.label}\n", 'bold')
+        txt.insert('end', f"{n} cycle(s) from {n_files} file(s) of the open folder (first, "
+                          f"middle and last cycle of each), {secs:.1f} s. Settings as in the "
+                          f"form now (not yet applied); pH, reference and windows from the "
+                          f"main window.\n\n")
+        for e in read_errors:
+            txt.insert('end', f"could not read {e}\n", 'bad')
+        if not n:
+            txt.insert('end', "No cycle could be analyzed.\n", 'bad')
+            return
+        txt.insert('end', f"{'column':<34}{'filled':>9}{'median':>12}{'min':>12}{'max':>12}"
+                          f"   blank in\n", 'bold')
+        for c in cols:
+            v = np.array([r.get(c, np.nan) for r in rows], dtype=float)
+            fin = v[np.isfinite(v)]
+            blank = [f"{r['file'][:22]} c{r['cycle']}" for r, x in zip(rows, v) if not np.isfinite(x)]
+            stats = (f"{np.median(fin):>12.5g}{fin.min():>12.5g}{fin.max():>12.5g}" if fin.size
+                     else f"{'-':>12}{'-':>12}{'-':>12}")
+            tag = 'good' if fin.size == n else ('bad' if fin.size < n / 2 else '')
+            txt.insert('end', f"{c:<34}{f'{fin.size}/{n}':>9}{stats}   "
+                              + (", ".join(blank[:4]) + (" …" if len(blank) > 4 else "")) + "\n",
+                       tag)
+        txt.insert('end', "\n")
+        if flags:
+            txt.insert('end', "Quality warnings on these columns:\n", 'bold')
+            by = {}
+            for f, c, k, s, d in flags:
+                by.setdefault((k, s), []).append((f, c, d))
+            for (k, s), hits in sorted(by.items()):
+                title, advice = mf.CHECKS[k]
+                txt.insert('end', f"  ! {title} - {s}: {len(hits)}/{n} cycle(s), "
+                                  f"e.g. {hits[0][2]}\n", 'bad')
+                txt.insert('end', f"      -> {advice}\n")
+        else:
+            txt.insert('end', "No quality warnings on these columns.\n", 'good')
+        txt.config(state='disabled')
 
     # ---------------- presets ----------------
     def _on_preset(self, _event=None):

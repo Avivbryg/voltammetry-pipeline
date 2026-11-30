@@ -253,7 +253,8 @@ def test_cycle_starting_mid_range():
     for key in ('tangent', 'abs'):
         a, b = _onset(c, key), _onset(rolled, key)
         assert a.keys() == b.keys()
-        assert all(abs(a[k] - b[k]) < 1e-9 for k in a), key
+        assert all((np.isnan(a[k]) and np.isnan(b[k])) or abs(a[k] - b[k]) < 1e-9
+                   for k in a), key
     assert np.isfinite(_onset(rolled, 'tangent')['onset_tangent_raw'])
 
 
@@ -271,8 +272,8 @@ def test_new_onset_types_are_off_in_default():
         sel['families']['onset']['variants'][k]['on'] = True
     cols = mf.selection_columns(sel)
     new = [c for c in cols if c not in LEGACY_COLUMNS]
-    assert new == ['onset_abs0p05mA_raw', 'onset_abs0p1mA_raw', 'onset_abs0p2mA_raw',
-                   'onset_abs0p05mA_corr', 'onset_abs0p1mA_corr', 'onset_abs0p2mA_corr',
+    assert new == ['onset_abs0p005mA_raw', 'onset_abs0p01mA_raw', 'onset_abs0p02mA_raw',
+                   'onset_abs0p005mA_corr', 'onset_abs0p01mA_corr', 'onset_abs0p02mA_corr',
                    'onset_base3sd_raw', 'onset_base5sd_raw', 'onset_base10sd_raw',
                    'onset_base3sd_corr', 'onset_base5sd_corr', 'onset_base10sd_corr',
                    'onset_tangent_raw', 'onset_tangent_corr',
