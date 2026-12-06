@@ -3921,7 +3921,7 @@ class ShowWindow(tk.Toplevel):
         self.canvas.get_tk_widget().pack(fill='both', expand=True)
 
         # right, top: the experiments, worst fit first
-        tk.Label(right, text="Experiments - worst fit first (Ctrl / Shift to select several)",
+        tk.Label(right, text="Experiments by group, worst fit first (Ctrl / Shift to select several)",
                  font=('TkDefaultFont', 9, 'bold'), anchor='w').pack(fill='x')
         lf = tk.Frame(right); lf.pack(fill='x')
         cols = ('fit', 'filled', 'warn', 'noise')
@@ -3966,10 +3966,14 @@ class ShowWindow(tk.Toplevel):
         self._state = None                       # the settings now (see _read_state)
         self._gen = 0
         self.draw_path = None
-        sel0 = self.metrics._read()[0]
+        self.tree.tag_configure('group', font=('TkDefaultFont', 9, 'bold'), background='#eef3fa')
+        for g in mf.GROUPS:
+            self.tree.insert('', 'end', iid=self.GROUP_ROW + g, text=f"{g} measurements",
+                             values=('', '', '', ''), open=True, tags=('group',))
         for p in self.files:
-            self.tree.insert('', 'end', iid=p, text=f"[{mf.group_of(p, sel0)}] {os.path.basename(p)}",
+            self.tree.insert(self.GROUP_ROW + 'OER', 'end', iid=p, text=os.path.basename(p),
                              values=('…', '', '', ''))
+        self._regroup(self.metrics._read()[0])
         if not self.files:
             self._message("Open a folder with data first (Open Folder in the main window), or "
                           "load a test sample (Test sample… in the Metrics panel).", bad=True)
@@ -4218,10 +4222,45 @@ class ShowWindow(tk.Toplevel):
         self._cache[(path, c)] = ({col: vals.get(col, np.nan) for col in st['cols']}, warned)
 
     # ---------- the cycle drawn on the left ----------
+    GROUP_ROW = 'group:'
+
+    def _regroup(self, sel):
+        """Each experiment under its group's header (OER / UOR, from the UOR
+        names of the form), worst fit first within a group; a header shows
+        how many experiments it has and their median fit."""
+        for g in mf.GROUPS:
+            kids = [p for p in self.files if mf.group_of(p, sel) == g]
+            head = self.GROUP_ROW + g
+            if kids:
+                self.tree.move(head, '', mf.GROUPS.index(g))   # (back) at the top level
+            else:
+                self.tree.detach(head)                          # no experiments: hidden
+
+            def rank(p):
+                f = self._scores[p]['fit'] if p in self._scores else np.nan
+                return (p not in self._scores, f if np.isfinite(f) else -1.0)
+            for i, p in enumerate(sorted(kids, key=rank)):
+                self.tree.move(p, self.GROUP_ROW + g, i)
+            fits = [self._scores[p]['fit'] for p in kids
+                    if p in self._scores and np.isfinite(self._scores[p]['fit'])]
+            self.tree.item(self.GROUP_ROW + g,
+                           text=f"{g} measurements ({len(kids)})",
+                           values=((f"{np.median(fits):.0f}" if fits else ''), 'median', '', ''))
+
+    def _selected(self):
+        """The selected experiments (not the group headers)."""
+        return [i for i in self.tree.selection() if not i.startswith(self.GROUP_ROW)]
+
     def _selection_changed(self):
-        sel = list(self.tree.selection())
+        heads = [i for i in self.tree.selection() if i.startswith(self.GROUP_ROW)]
+        if heads:                     # a header is not an experiment: keep the experiments
+            self.tree.selection_set(*[p for p in getattr(self, '_last_sel', [])
+                                      if self.tree.exists(p)] or ())
+            return
+        sel = self._selected()
         if not sel:
             return
+        self._last_sel = sel
         focus = self.tree.focus()
         path = focus if focus in sel else sel[0]
         if path != self.draw_path:
@@ -4233,6 +4272,7 @@ class ShowWindow(tk.Toplevel):
         self.draw_path = path
         g = self._group(path)
         self.file_label.config(text=f"[{g}] {os.path.basename(path)}")
+        self.tree.see(path)
         self._set_tune_group(g, f"(this experiment is a {g} measurement)")
         try:
             self._cycles_of(path)
@@ -4261,6 +4301,7 @@ class ShowWindow(tk.Toplevel):
             self._scores.clear()
             for p in self.files:
                 self.tree.item(p, values=('…', '', '', ''), tags=())
+            self._regroup(st['sel'])           # the UOR names may have changed
             self.tcol_box.config(values=st['cols'])
             if self.tcol_var.get() not in st['cols']:
                 self.tcol_var.set(st['cols'][0])
@@ -4318,7 +4359,7 @@ class ShowWindow(tk.Toplevel):
         self.after(1, self._work, self._gen)
 
     def _tasks(self):
-        selected = [p for p in self.tree.selection()]
+        selected = self._selected()
         for group, n in ((selected, self.RATE_CYCLES), (self.files, self.RATE_CYCLES),
                          (selected, self.TREND_MAX)):
             for p in group:
@@ -4377,18 +4418,13 @@ class ShowWindow(tk.Toplevel):
                                       fmt(s['filled']), fmt(s['warn']), fmt(s['noise'], False)),
                            tags=('bad',) if s['fit'] < 50 else (('ok',) if s['fit'] >= 85 else ()))
             changed = True
-        if changed:   # worst first; experiments not rated yet at the end
-            def rank(p):
-                f = self._scores[p]['fit'] if p in self._scores else np.nan
-                return (p not in self._scores, f if np.isfinite(f) else -1.0)
-            order = sorted(self.files, key=rank)
-            for i, p in enumerate(order):
-                self.tree.move(p, '', i)
+        if changed:   # worst first within each group; not rated yet at the end
+            self._regroup(self._state['sel'])
 
     def _trend_draw(self):
         if self._state is None:
             return
-        selected = [p for p in self.tree.selection() if p in self._keys]
+        selected = [p for p in self._selected() if p in self._keys]
         series = []
         several = len(selected) > 1
         for p in selected:
