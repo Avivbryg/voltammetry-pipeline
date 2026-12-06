@@ -2504,7 +2504,13 @@ class CVExplorer(tk.Tk):
         for p in mat.columns:
             if p == target:
                 continue
-            r = tgt.corr(mat[p], method=method)
+            if method == 'spearman':
+                # Pearson on the ranks of the paired values: the same number,
+                # without SciPy (pandas' Series.corr needs it for Spearman)
+                m = tgt.notna() & mat[p].notna()
+                r = tgt[m].rank().corr(mat[p][m].rank()) if m.sum() >= 2 else np.nan
+            else:
+                r = tgt.corr(mat[p], method=method)
             out[p] = r
 
         s = pd.Series(out).dropna()

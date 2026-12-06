@@ -61,6 +61,9 @@ def _cycle(with_anodic=True, n=4001, s=0.015):
 
 
 def test_locate_peak_position_and_width():
+    if not cv_preflight.HAS_SCIPY:      # the peak search needs scipy.signal
+        print("    (skipped: SciPy is not installed)")
+        return
     E, I = _cycle()
     e, w, _ = cv_preflight.locate_peak(E, I, 'fwd')
     assert abs(e - 1.42) < 2e-3
@@ -70,6 +73,9 @@ def test_locate_peak_position_and_width():
 
 
 def test_locate_peak_none_when_current_only_rises():
+    if not cv_preflight.HAS_SCIPY:      # the peak search needs scipy.signal
+        print("    (skipped: SciPy is not installed)")
+        return
     E, I = _cycle(with_anodic=False)
     assert cv_preflight.locate_peak(E, I, 'fwd') is None
     assert cv_preflight.locate_peak(E, I, 'bwd') is not None

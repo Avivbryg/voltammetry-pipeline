@@ -75,7 +75,7 @@ def test_cross_section_finds_the_real_relation_not_the_trend():
     # pooling all cycles turns the shared trend into a clear correlation,
     # well above what any single cycle shows:
     pooled = DF[DF['meas'] == 'UOS-night']
-    r_pooled = pooled['cathodic_E_raw'].corr(pooled['trend_only_I'], method='spearman')
+    r_pooled = pooled['cathodic_E_raw'].rank().corr(pooled['trend_only_I'].rank())  # Spearman, no SciPy
     r_cross = cs[(cs['group'] == 'UOS-night') & (cs['param'] == 'trend_only_I')]['r'].abs()
     assert r_pooled > 0.35 and r_pooled > r_cross.max() + 0.15
 

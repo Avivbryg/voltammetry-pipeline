@@ -158,8 +158,12 @@ def _corr(x, y, method):
     if HAS_SCIPY:
         r, p = (stats.spearmanr if method == 'spearman' else stats.pearsonr)(x[m], y[m])
         return float(r), float(p), n
+    # without SciPy: no p-value; Spearman as Pearson on the ranks (pandas'
+    # own Series.corr needs SciPy for Spearman)
     xs, ys = pd.Series(x[m]), pd.Series(y[m])
-    return float(xs.corr(ys, method=method)), np.nan, n
+    if method == 'spearman':
+        xs, ys = xs.rank(), ys.rank()
+    return float(np.corrcoef(xs, ys)[0, 1]), np.nan, n
 
 
 def bh_q(p):

@@ -2,4 +2,4 @@ numpy
 pandas
 matplotlib
 pillow
-scipy  # optional: Savitzky-Golay smoothing
+scipy  # optional, recommended: Savitzky-Golay smoothing, the peak search of the batch check, p- and q-values in Screening
