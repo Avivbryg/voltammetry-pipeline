@@ -34,6 +34,7 @@ import time
 import sys
 import pickle
 import queue
+import collections
 import subprocess
 import tempfile
 import threading
@@ -3758,28 +3759,38 @@ class MetricsDialog(tk.Toplevel):
 
 class ShowWindow(tk.Toplevel):
     """What one variant measures, drawn on one real cycle with the values in
-    the Metrics form now (analyzer/metric_show.py): the window, threshold or
-    baseline, the fitted line or area, and the point found, with the values
-    and why a value is blank. Cycles from the test sample, else the open
-    folder."""
+    the Metrics form now (analyzer/metric_show.py), next to a list of the
+    experiments rated by how well the variant works on each (worst first)
+    and the values against cycle number of the experiments selected there.
+
+    Experiments: the files of the test sample, else every file of the open
+    folder. The values are computed in the background, a little at a time:
+    first a spread of cycles of the selected experiments, then of all (for
+    the rating), then more cycles of the selected ones (for the trend).
+    Everything is computed again when the settings in the form change."""
+
+    RATE_CYCLES = 30    # cycles per experiment for the rating, spread
+    TREND_MAX = 200     # cycles per selected experiment for the trend, spread
+    BUDGET = 0.06       # seconds of work per step, so the window stays usable
+    KEEP_FILES = 6      # experiments whose data are kept in memory
 
     def __init__(self, metrics, fam, var):
         super().__init__(metrics)
         self.metrics, self.app, self.fam, self.var = metrics, metrics.app, fam, var
         self.title(f"Show: {fam.label} > {var.label}")
-        self.geometry("1560x840")
+        self.geometry("1600x880")
         self.transient(metrics)
         sample = getattr(self.app, '_test_sample', None)
         self.sample = sample
-        self.files = list(sample['files']) if sample else metrics._test_files()
+        if sample:
+            self.files = list(sample['files'])
+        else:
+            paths = list(dict.fromkeys(list(self.app.file_nodes.values()) + list(self.app.files)))
+            self.files = [p for p in paths if p and os.path.isfile(p)]
 
         bar = tk.Frame(self); bar.pack(fill='x', padx=8, pady=6)
-        tk.Label(bar, text="File").pack(side='left')
-        self.file_var = tk.StringVar()
-        self.file_box = ttk.Combobox(bar, textvariable=self.file_var, state='readonly', width=48,
-                                     values=[os.path.basename(f) for f in self.files])
-        self.file_box.pack(side='left', padx=(4, 10))
-        self.file_box.bind('<<ComboboxSelected>>', lambda e: self._file_changed())
+        self.file_label = tk.Label(bar, text="", font=('TkDefaultFont', 9, 'bold'))
+        self.file_label.pack(side='left', padx=(0, 10))
         tk.Label(bar, text="Cycle").pack(side='left')
         tk.Button(bar, text="<", width=2, command=lambda: self._step(-1)).pack(side='left', padx=(4, 0))
         self.cyc_var = tk.StringVar()
@@ -3794,37 +3805,80 @@ class ShowWindow(tk.Toplevel):
         self.curve_box.pack(side='left', padx=(4, 10))
         self.curve_box.bind('<<ComboboxSelected>>', lambda e: self.redraw())
         tk.Button(bar, text="Redraw with the form's values", command=self.redraw).pack(side='left')
+        self.status = tk.Label(bar, text="", fg=MetricsDialog.GREY)
+        self.status.pack(side='right')
 
-        self.txt = tk.Text(self, height=9, wrap='word', font=('TkDefaultFont', 9), padx=8, pady=6,
+        self.txt = tk.Text(self, height=8, wrap='word', font=('TkDefaultFont', 9), padx=8, pady=6,
                            relief='flat', bg='#fbfbfb')
         self.txt.pack(side='bottom', fill='x', padx=8, pady=(0, 8))
         self.txt.tag_configure('bold', font=('TkDefaultFont', 9, 'bold'))
         self.txt.tag_configure('bad', foreground=MetricsDialog.ERR)
+
         body = tk.PanedWindow(self, orient='horizontal', sashwidth=5, sashrelief='raised')
         body.pack(fill='both', expand=True, padx=8)
         left, right = tk.Frame(body), tk.Frame(body)
         body.add(left, stretch='always', minsize=500)
-        body.add(right, stretch='never', minsize=280, width=430)
+        body.add(right, stretch='never', minsize=320, width=480)
         self.fig = Figure(figsize=(11, 6), dpi=90)
         self.canvas = FigureCanvasTkAgg(self.fig, left)
         NavigationToolbar2Tk(self.canvas, left).update()
         self.canvas.get_tk_widget().pack(fill='both', expand=True)
-        # right: the values against cycle number (click a point to show that cycle)
-        self.tfig = Figure(figsize=(4.8, 6), dpi=90)
+
+        # right, top: the experiments, worst fit first
+        tk.Label(right, text="Experiments - worst fit first (Ctrl / Shift to select several)",
+                 font=('TkDefaultFont', 9, 'bold'), anchor='w').pack(fill='x')
+        lf = tk.Frame(right); lf.pack(fill='x')
+        cols = ('fit', 'filled', 'warn', 'noise')
+        self.tree = ttk.Treeview(lf, columns=cols, height=9, selectmode='extended')
+        self.tree.heading('#0', text='experiment')
+        self.tree.column('#0', width=220, stretch=True)
+        for c, w, h in (('fit', 50, 'fit'), ('filled', 55, 'filled'), ('warn', 55, 'warnings'),
+                        ('noise', 50, 'noise')):
+            self.tree.heading(c, text=h)
+            self.tree.column(c, width=w, anchor='e', stretch=False)
+        sb = tk.Scrollbar(lf, orient='vertical', command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        self.tree.pack(side='left', fill='x', expand=True)
+        self.tree.tag_configure('bad', foreground=MetricsDialog.ERR)
+        self.tree.tag_configure('ok', foreground='#0a7d33')
+        self.tree.bind('<<TreeviewSelect>>', lambda e: self._selection_changed())
+        tk.Label(right, text=f"fit 0-100 = filled x (1 - warnings/2) x (1 - noise/2), on "
+                             f"{self.RATE_CYCLES} cycles spread over each experiment. filled: "
+                             f"share of non-blank values; warnings: share of cycles with a "
+                             f"quality warning; noise: cycle-to-cycle jumps against the overall "
+                             f"spread (0 smooth, 1 like random).",
+                 fg=MetricsDialog.GREY, font=('TkDefaultFont', 8), justify='left', anchor='w',
+                 wraplength=460).pack(fill='x', pady=(2, 4))
+        cr = tk.Frame(right); cr.pack(fill='x')
+        tk.Label(cr, text="Column, for several experiments:").pack(side='left')
+        self.tcol_var = tk.StringVar()
+        self.tcol_box = ttk.Combobox(cr, textvariable=self.tcol_var, state='readonly', width=28)
+        self.tcol_box.pack(side='left', padx=(4, 0))
+        self.tcol_box.bind('<<ComboboxSelected>>', lambda e: self._trend_draw())
+        # right, bottom: values against cycle number
+        self.tfig = Figure(figsize=(5, 5), dpi=90)
         self.tcanvas = FigureCanvasTkAgg(self.tfig, right)
         self.tcanvas.get_tk_widget().pack(fill='both', expand=True)
         self.tcanvas.mpl_connect('button_press_event', self._trend_click)
-        self._trend = None
-        self._trend_gen = 0
+        self._drawn = []
 
-        self._data = {}
+        self._data = collections.OrderedDict()   # path -> (cycles {c: (E, I, t)}, ocv)
+        self._keys = {}                          # path -> sorted cycle numbers
+        self._cache = {}                         # (path, cycle) -> ({col: value}, warned)
+        self._scores = {}                        # path -> fit_score dict
+        self._state = None                       # the settings now (see _read_state)
+        self._gen = 0
+        self.draw_path = None
+        for p in self.files:
+            self.tree.insert('', 'end', iid=p, text=os.path.basename(p), values=('…', '', '', ''))
         if not self.files:
             self._message("Open a folder with data first (Open Folder in the main window), or "
                           "load a test sample (Test sample… in the Metrics panel).", bad=True)
             return
-        self.file_box.current(0)
-        self._file_changed()
+        self.tree.selection_set(self.files[0])   # -> _selection_changed -> redraw
 
+    # ---------- data ----------
     def _message(self, text, bad=False):
         self.txt.config(state='normal')
         self.txt.delete('1.0', 'end')
@@ -3832,28 +3886,100 @@ class ShowWindow(tk.Toplevel):
         self.txt.config(state='disabled')
 
     def _cycles_of(self, path):
-        """{cycle: (E, I, t)} and the OCV flag of a file (read once)."""
-        if path not in self._data:
-            if self.sample:
-                f = self.sample['files'][path]
-                self._data[path] = ({c: f['data'][c] for c in sorted(f['data'])}, f['ocv'])
-            else:
-                E, I, t, cyc, ocv = self.metrics._test_data(path)
-                self._data[path] = ({int(c): (E[cyc == c], I[cyc == c], t[cyc == c])
-                                     for c in sorted(set(cyc.tolist()))}, ocv)
-        return self._data[path]
+        """({cycle: (E, I, t)}, ocv) of a file; only the last few files are
+        kept in memory (read again from the local cache when needed)."""
+        if path in self._data:
+            self._data.move_to_end(path)
+            return self._data[path]
+        if self.sample:
+            f = self.sample['files'][path]
+            out = ({c: f['data'][c] for c in sorted(f['data'])}, f['ocv'])
+        else:
+            E, I, t, cyc, meta = cv_core.read_cached(path)
+            cyc = np.asarray(cyc)
+            out = ({int(c): (E[cyc == c], I[cyc == c], t[cyc == c])
+                    for c in sorted(set(cyc.tolist()))}, bool(meta.get('ocv', False)))
+            while len(self._data) >= self.KEEP_FILES:
+                self._data.popitem(last=False)
+        self._data[path] = out
+        self._keys[path] = list(out[0])
+        return out
 
-    def _file_changed(self):
-        path = self.files[self.file_box.current()]
+    def _spread(self, path, n):
+        keys = self._keys[path]
+        if len(keys) <= n:
+            return list(keys)
+        pos = np.linspace(0, len(keys) - 1, n).round().astype(int)
+        return [keys[i] for i in sorted(set(pos))]
+
+    def _read_state(self):
+        """The variant as set in the form now, or None (and a message)."""
+        sel, err = self.metrics._test_selection(self.fam, self.var)
+        if err:
+            self._message(err, bad=True)
+            return None
+        built = [f for f in mf.build_families(sel) if f.key == self.fam.key]
+        if not built:
+            self._message("This variant gives no columns with the form's values.", bad=True)
+            return None
+        fam = built[0]
+        var = next(v for v in fam.variants if v.key == self.var.key)
+        curve = self.curve_var.get()
+        self.curve_box.config(values=list(fam.curves))   # the curves ticked in the form
+        if curve not in fam.curves:
+            curve = fam.curves[0]
+            self.curve_var.set(curve)
+        # the rating computes only this curve, with the quality checks for the warnings
+        sel1 = json.loads(json.dumps(sel))
+        sel1['families'][fam.key]['curves'] = [curve]
+        settings = self.metrics._test_settings()
+        key = (curve, json.dumps(sel1, sort_keys=True, default=str),
+               json.dumps(settings, sort_keys=True, default=str))
+        return dict(key=key, sel=sel, fam=fam, var=var, curve=curve, settings=settings,
+                    families=mf.build_families(sel1), cols=fam.columns(var, curve))
+
+    def _compute(self, path, c):
+        """Values of the variant on one cycle, and whether it has a warning."""
+        st = self._state
+        cycles, ocv = self._cycles_of(path)
+        E, I, t = cycles[c]
+        smoother = lambda y: self.app._maybe_smooth(y, for_what='derivatives')
+        vals, warned = {}, False
         try:
-            cycles, _ = self._cycles_of(path)
+            ctx = cv_core.cycle_context(E, I, t, ocv, os.path.basename(path), c, st['settings'],
+                                        st['sel'], smoother=smoother)
+            if ctx is not None and ctx.curve(st['curve']) is not None:
+                row = mf.analyze_cycle(ctx, st['families'])
+                vals = {col: float(row.get(col, np.nan)) for col in st['cols']}
+                warned = any(s in vals or k == 'few_points' for k, s, d in ctx.flags)
+        except Exception:
+            vals = {}
+        self._cache[(path, c)] = ({col: vals.get(col, np.nan) for col in st['cols']}, warned)
+
+    # ---------- the cycle drawn on the left ----------
+    def _selection_changed(self):
+        sel = list(self.tree.selection())
+        if not sel:
+            return
+        focus = self.tree.focus()
+        path = focus if focus in sel else sel[0]
+        if path != self.draw_path:
+            self._show_file(path)
+        else:
+            self._plan()
+
+    def _show_file(self, path, cycle=None):
+        self.draw_path = path
+        self.file_label.config(text=os.path.basename(path))
+        try:
+            self._cycles_of(path)
         except Exception as e:
             self._message(f"Could not read {os.path.basename(path)}: {e}", bad=True)
             return
-        keys = list(cycles)
+        keys = self._keys[path]
         self.cyc_box.config(values=[str(c) for c in keys])
         if keys:
-            self.cyc_box.current(len(keys) // 2)
+            self.cyc_box.current(keys.index(cycle) if cycle in keys else len(keys) // 2)
         self.redraw()
 
     def _step(self, d):
@@ -3863,41 +3989,42 @@ class ShowWindow(tk.Toplevel):
             self.redraw()
 
     def redraw(self):
-        sel, err = self.metrics._test_selection(self.fam, self.var)
-        if err:
-            self._message(err, bad=True)
+        st = self._read_state()
+        if st is None or not self.draw_path or not self.cyc_var.get():
             return
-        built = [f for f in mf.build_families(sel) if f.key == self.fam.key]
-        if not built or not self.cyc_var.get():
-            self._message("Nothing to draw (no cycle, or the variant has no columns).", bad=True)
-            return
-        fam = built[0]
-        var = next(v for v in fam.variants if v.key == self.var.key)
-        curve = self.curve_var.get()
-        self.curve_box.config(values=list(fam.curves))   # the curves ticked in the form
-        if curve not in fam.curves:
-            curve = fam.curves[0]
-            self.curve_var.set(curve)
-        path = self.files[self.file_box.current()]
+        if self._state is None or self._state['key'] != st['key']:
+            self._state = st                       # new settings: compute everything again
+            self._cache.clear()
+            self._scores.clear()
+            for p in self.files:
+                self.tree.item(p, values=('…', '', '', ''), tags=())
+            self.tcol_box.config(values=st['cols'])
+            if self.tcol_var.get() not in st['cols']:
+                self.tcol_var.set(st['cols'][0])
+        fam, var, curve = st['fam'], st['var'], st['curve']
+        path = self.draw_path
         cycles, ocv = self._cycles_of(path)
         c = int(self.cyc_var.get())
         E, I, t = cycles[c]
         smoother = lambda y: self.app._maybe_smooth(y, for_what='derivatives')
-        ctx = cv_core.cycle_context(E, I, t, ocv, os.path.basename(path), c,
-                                    self.metrics._test_settings(), sel, smoother=smoother)
+        ctx = cv_core.cycle_context(E, I, t, ocv, os.path.basename(path), c, st['settings'],
+                                    st['sel'], smoother=smoother)
         if ctx is None:
             self.fig.clear()
-            self.canvas.draw_idle()
+            self.canvas.draw()
             self._message(f"Cycle {c} has no potential sweep (too few points).", bad=True)
-            return
-        try:
-            explain, lines, values = metric_show.draw(self.fig, ctx, fam, var, curve)
-        except Exception as e:
-            self.fig.clear()
-            self.canvas.draw_idle()
-            self._message(f"Could not draw this cycle: {type(e).__name__}: {e}", bad=True)
-            return
-        self.canvas.draw()
+        else:
+            try:
+                explain, lines, values = metric_show.draw(self.fig, ctx, fam, var, curve)
+                self.canvas.draw()
+                self._explain(explain, lines, values)
+            except Exception as e:
+                self.fig.clear()
+                self.canvas.draw()
+                self._message(f"Could not draw this cycle: {type(e).__name__}: {e}", bad=True)
+        self._plan()
+
+    def _explain(self, explain, lines, values):
         self.txt.config(state='normal')
         self.txt.delete('1.0', 'end')
         self.txt.insert('end', "How it works: ", 'bold')
@@ -3910,81 +4037,135 @@ class ShowWindow(tk.Toplevel):
                 f"{k} = {('blank' if not np.isfinite(x) else f'{x:.5g}')}"
                 for k, x in values.items()) + "\n")
         self.txt.insert('end', "Settings as in the form now (not yet applied); pH, reference "
-                               "and smoothing from the main window.", '')
+                               "and smoothing from the main window.")
         self.txt.config(state='disabled')
-        self._trend_request(fam, var, curve, sel, path, c)
 
-    # ---------- values against cycle number (right) ----------
-    TREND_MAX = 200     # at most this many cycles of a file, spread evenly
-    TREND_BUDGET = 0.06 # seconds of computing per step, so the window stays responsive
-
-    def _trend_request(self, fam, var, curve, sel, path, current):
-        """Compute the variant on the file's cycles (again only when the file,
-        curve or settings changed), a few at a time; else just move the
-        marker of the current cycle."""
-        settings = self.metrics._test_settings()
-        key = (path, curve, json.dumps(sel, sort_keys=True, default=str),
-               json.dumps(settings, sort_keys=True, default=str))
-        if self._trend is not None and self._trend['key'] == key:
-            self._trend['current'] = current
-            self._trend_draw()
+    # ---------- background work: rating and trend ----------
+    def _plan(self):
+        """(Re)start the background work in order: the selected experiments'
+        rating cycles, every experiment's rating cycles, then the selected
+        experiments' trend cycles. Done cycles are not computed again."""
+        if self._state is None:
             return
-        cycles, ocv = self._cycles_of(path)
-        keys = list(cycles)
-        if len(keys) > self.TREND_MAX:
-            pos = np.linspace(0, len(keys) - 1, self.TREND_MAX).round().astype(int)
-            keys = [keys[i] for i in sorted(set(pos))]
-        self._trend_gen += 1
-        self._trend = dict(key=key, gen=self._trend_gen, fam=fam, var=var, curve=curve, sel=sel,
-                           settings=settings, path=path, ocv=ocv, todo=keys, n_all=len(cycles),
-                           done=[], values={}, current=current)
-        self.after(1, self._trend_step, self._trend_gen)
-
-    def _trend_step(self, gen):
-        tr = self._trend
-        if tr is None or tr['gen'] != gen or not self.winfo_exists():
-            return                       # a newer request replaced this one
-        cycles, _ = self._cycles_of(tr['path'])
-        smoother = lambda y: self.app._maybe_smooth(y, for_what='derivatives')
-        t0 = time.perf_counter()
-        while tr['todo'] and time.perf_counter() - t0 < self.TREND_BUDGET:
-            c = tr['todo'].pop(0)
-            E, I, t = cycles[c]
-            vals = {}
-            try:
-                ctx = cv_core.cycle_context(E, I, t, tr['ocv'], os.path.basename(tr['path']), c,
-                                            tr['settings'], tr['sel'], smoother=smoother)
-                if ctx is not None and ctx.curve(tr['curve']) is not None:
-                    vals = tr['fam'].compute(ctx, tr['var'], tr['curve'])
-            except Exception:
-                vals = {}
-            tr['done'].append(c)
-            for col in tr['fam'].columns(tr['var'], tr['curve']):
-                tr['values'].setdefault(col, []).append(float(vals.get(col, np.nan)))
+        self._gen += 1
+        self.status.config(text="computing…")
         self._trend_draw()
-        if tr['todo']:
-            self.after(1, self._trend_step, gen)
+        self.after(1, self._work, self._gen)
+
+    def _tasks(self):
+        selected = [p for p in self.tree.selection()]
+        for group, n in ((selected, self.RATE_CYCLES), (self.files, self.RATE_CYCLES),
+                         (selected, self.TREND_MAX)):
+            for p in group:
+                if p not in self._keys:
+                    yield ('read', p, None)
+                    if p not in self._keys:      # unreadable
+                        continue
+                for c in self._spread(p, n):
+                    if (p, c) not in self._cache:
+                        yield ('cycle', p, c)
+
+    def _work(self, gen):
+        if gen != self._gen or not self.winfo_exists():
+            return                               # replaced by a newer plan
+        t0 = time.perf_counter()
+        busy = False
+        for kind, p, c in self._tasks():
+            busy = True
+            if kind == 'read':
+                self.status.config(text=f"reading {os.path.basename(p)}…")
+                try:
+                    self._cycles_of(p)
+                except Exception:
+                    self._keys[p] = []
+                    self.tree.item(p, values=('error', '', '', ''), tags=('bad',))
+            else:
+                self._compute(p, c)
+            if time.perf_counter() - t0 > self.BUDGET:
+                break
+        else:
+            busy = False
+        self._update_scores()
+        self._trend_draw()
+        if busy:
+            n_done = sum(1 for p in self.files if p in self._scores)
+            self.status.config(text=f"computing… rated {n_done}/{len(self.files)} experiments")
+            self.after(1, self._work, gen)
+        else:
+            self.status.config(text=f"done: {len(self.files)} experiments rated")
+
+    def _update_scores(self):
+        changed = False
+        for p in self.files:
+            if p in self._scores or p not in self._keys:
+                continue
+            cyc = self._spread(p, self.RATE_CYCLES)
+            if not cyc or any((p, c) not in self._cache for c in cyc):
+                continue
+            vals = {col: [self._cache[(p, c)][0][col] for c in cyc] for col in self._state['cols']}
+            s = metric_show.fit_score(vals, [self._cache[(p, c)][1] for c in cyc])
+            self._scores[p] = s
+            fmt = lambda x, pct=True: '-' if not np.isfinite(x) else (f"{100 * x:.0f}%" if pct
+                                                                       else f"{x:.2f}")
+            self.tree.item(p, values=('-' if not np.isfinite(s['fit']) else f"{s['fit']:.0f}",
+                                      fmt(s['filled']), fmt(s['warn']), fmt(s['noise'], False)),
+                           tags=('bad',) if s['fit'] < 50 else (('ok',) if s['fit'] >= 85 else ()))
+            changed = True
+        if changed:   # worst first; experiments not rated yet at the end
+            def rank(p):
+                f = self._scores[p]['fit'] if p in self._scores else np.nan
+                return (p not in self._scores, f if np.isfinite(f) else -1.0)
+            order = sorted(self.files, key=rank)
+            for i, p in enumerate(order):
+                self.tree.move(p, '', i)
 
     def _trend_draw(self):
-        tr = self._trend
-        if tr is None:
+        if self._state is None:
             return
-        n_done, n_sel = len(tr['done']), len(tr['done']) + len(tr['todo'])
-        metric_show.draw_trend(self.tfig, tr['done'], tr['values'], tr['current'],
-                               computing=(n_done, n_sel) if tr['todo'] else None,
-                               n_all=tr['n_all'])
+        selected = [p for p in self.tree.selection() if p in self._keys]
+        series = []
+        several = len(selected) > 1
+        cols = [self.tcol_var.get()] if several else self._state['cols']
+        for p in selected:
+            done = [c for c in self._spread(p, self.TREND_MAX) if (p, c) in self._cache]
+            for col in cols:
+                series.append(dict(
+                    label=(os.path.splitext(os.path.basename(p))[0][:34] if several else col),
+                    col=col, x=done, y=[self._cache[(p, c)][0][col] for c in done],
+                    current=(p == self.draw_path), path=p))
+        cur = int(self.cyc_var.get()) if self.cyc_var.get() else None
+        n_all = len(self._keys.get(self.draw_path, []))
+        title = (f"{self.tcol_var.get()}, {len(selected)} experiments" if several else
+                 f"Values against cycle ({min(n_all, self.TREND_MAX)} of {n_all} cycles)"
+                 if n_all > self.TREND_MAX else "Values against cycle")
+        self._drawn = metric_show.draw_trend(self.tfig, series, cur, title)
         self.tcanvas.draw()
 
     def _trend_click(self, event):
-        """Click on the trend plot: show the nearest computed cycle."""
-        tr = self._trend
-        if tr is None or event.xdata is None or not tr['done']:
+        """Click on the trend plot: show the nearest point's experiment and cycle."""
+        if event.x is None or not self._drawn:
             return
-        c = min(tr['done'], key=lambda k: abs(k - event.xdata))
-        values = [int(v) for v in self.cyc_box.cget('values')]
-        if c in values:
-            self.cyc_box.current(values.index(c))
-            self.redraw()
+        best = None
+        for line, s in self._drawn:
+            xy = line.get_xydata()
+            ok = np.all(np.isfinite(xy), axis=1)
+            if not ok.any():
+                continue
+            disp = line.axes.transData.transform(xy[ok])
+            d = np.hypot(disp[:, 0] - event.x, disp[:, 1] - event.y)
+            k = int(np.argmin(d))
+            if best is None or d[k] < best[0]:
+                best = (d[k], s['path'], int(xy[ok][k, 0]))
+        if best is None or best[0] > 25:
+            return
+        _, path, c = best
+        if path != self.draw_path:
+            self._show_file(path, c)
+        else:
+            keys = self._keys[path]
+            if c in keys:
+                self.cyc_box.current(keys.index(c))
+                self.redraw()
 
 
 class TestSampleDialog(tk.Toplevel):

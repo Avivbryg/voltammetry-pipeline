@@ -74,17 +74,33 @@ def test_missing_curve_is_explained_not_drawn():
 
 
 def test_trend_plot():
-    cycles = [1, 50, 100, 150]
-    values = {'Qa_cap_raw': [1.0, 2.0, np.nan, 3.0], 'QcQa_cap_raw': [0.4, 0.5, 0.55, 0.6]}
+    x = [1, 50, 100, 150]
+    series = [dict(label='Qa_cap_raw', col='Qa_cap_raw', x=x, y=[1.0, 2.0, np.nan, 3.0]),
+              dict(label='QcQa_cap_raw', col='QcQa_cap_raw', x=x, y=[0.4, 0.5, 0.55, 0.6])]
     fig = Figure()
-    ms.draw_trend(fig, cycles, values, current=100, computing=(4, 10))
-    axes = fig.get_axes()
-    assert len(axes) == 2                                   # the ratio on its own axis
-    assert 'computing 4/10' in axes[0].get_title()
+    drawn = ms.draw_trend(fig, series, current=100, title='T')
+    assert len(fig.get_axes()) == 2 and len(drawn) == 2     # the ratio on its own axis
     labels = [t.get_text() for t in fig.legends[0].get_texts()]
     assert 'Qa_cap_raw  (1 blank)' in labels and 'QcQa_cap_raw (right)' in labels
-    ms.draw_trend(fig, cycles, {'onset_raw_E_p5': [1.3, 1.31, 1.32, 1.33]}, n_all=300)
-    assert len(fig.get_axes()) == 1 and '4 of 300' in fig.get_axes()[0].get_title()
+    two = [dict(label='exp A', col='onset_raw_E_p5', x=x, y=[1.3, 1.31, 1.32, 1.33], current=True),
+           dict(label='exp B', col='onset_raw_E_p5', x=x, y=[1.2, 1.21, 1.22, 1.23], current=False)]
+    ms.draw_trend(fig, two, current=50)
+    assert len(fig.get_axes()) == 1
+    assert [t.get_text() for t in fig.legends[0].get_texts()] == ['exp A', 'exp B']
+
+
+def test_fit_score():
+    smooth = {'a': list(np.linspace(1.30, 1.40, 30))}
+    s = ms.fit_score(smooth, [False] * 30)
+    assert s['filled'] == 1 and s['warn'] == 0 and s['noise'] < 0.15 and s['fit'] > 90
+    rng = np.random.default_rng(0)
+    noisy = {'a': list(rng.normal(size=300))}
+    assert ms.fit_score(noisy, [False] * 300)['noise'] > 0.8
+    blank = {'a': [np.nan] * 10}
+    assert ms.fit_score(blank, [True] * 10)['fit'] == 0
+    half = {'a': [1.0, np.nan] * 10}
+    s = ms.fit_score(half, [True, False] * 10)
+    assert s['filled'] == 0.5 and s['warn'] == 0.5
 
 
 if __name__ == '__main__':
