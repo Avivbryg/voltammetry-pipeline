@@ -705,7 +705,10 @@ def set_combobox_values(cb: ttk.Combobox, values: list, keep=None):
 
 # ========== SECTION 8: MAIN APP ==========
 class CVExplorer(tk.Tk):
-    def __init__(self):
+    def __init__(self, paths=None):
+        """paths: CSV files and/or folders to load at start (from the command
+        line, e.g. when CV Analyzer opens the Explorer); without them the
+        last folder is loaded as before."""
         super().__init__()
         self.title("CV Metrics Explorer")
         self.geometry("1280x820")
@@ -801,7 +804,10 @@ class CVExplorer(tk.Tk):
 
         self._install_live_style_traces()
         self._refresh_filters_and_lists()
-        self._auto_load_last_folder()
+        if paths:
+            self._load_start_paths(paths)
+        else:
+            self._auto_load_last_folder()
 
     # ========== SECTION 8.1: LIVE STYLE ==========
     def _install_live_style_traces(self):
@@ -1469,6 +1475,28 @@ class CVExplorer(tk.Tk):
         self.status_var.set(
             f"Auto-loaded {len(paths)} file(s) from last folder: {folder}"
         )
+
+    def _load_start_paths(self, paths):
+        """Load the files and folders given at start. A folder loads its top
+        level CSVs, as 'Load a folder…' does (and becomes the last folder)."""
+        files, missing = [], []
+        for p in paths:
+            if os.path.isdir(p):
+                files += sorted(os.path.join(p, fn) for fn in os.listdir(p)
+                                if fn.lower().endswith(".csv"))
+                cfg = load_config()
+                cfg["last_folder"] = p
+                save_config(cfg)
+            elif os.path.isfile(p):
+                files.append(p)
+            else:
+                missing.append(p)
+        if files:
+            self._load_paths(list(dict.fromkeys(files)))
+        if missing:
+            self.status_var.set(self.status_var.get() + "  Not found: " + ", ".join(missing))
+        elif not files:
+            self.status_var.set("No CSV files in: " + ", ".join(paths))
 
     # Columns of CV Analyzer's combined table (_batch/all_cycles.csv) that
     # describe the experiment rather than measure something.
@@ -3081,7 +3109,9 @@ def install_appendix_tab(app):
 
 
 if __name__ == "__main__":
-    app = CVExplorer()
+    import sys
+    # python cv_metrics_explorer.py [CSV file or folder ...]
+    app = CVExplorer(paths=[os.path.abspath(a) for a in sys.argv[1:]])
     try:
         from screening_tab import install_screening_tab
         install_screening_tab(app)  # "Screening": target vs every parameter, across experiments
