@@ -460,7 +460,7 @@ def cycle_context(E, I, t, is_ocv, file, cycle, settings, selection, smoother=No
 
     kw = {'an_window': tuple(settings['anodic_window_V']),
           'cath_window': tuple(settings['cathodic_window_V'])}
-    kw.update(mf.shared_settings(selection))   # windows set in the Metrics panel win
+    kw.update(mf.shared_settings(mf.selection_for(selection, file)))   # Metrics windows win
     return mf.CycleContext(
         file=file, cycle=int(cycle), curves={'raw': raw, 'corr': corr},
         junction_range=mf.JUNCTION_RANGE, onset_min_run=int(settings.get('onset_min_run') or 4),
@@ -513,10 +513,11 @@ def analyze_file(path, settings, selection, cycles=None, use_cache=False):
     missing_cycles (requested but not in the file).
     """
     E, I, t, cyc, meta = read_cached(path, use_cache)
+    name = os.path.basename(path)
+    selection = mf.selection_for(selection, name)    # the file's group: OER or UOR values
     families = mf.build_families(selection)
     smoother = derivative_smoother(settings)
     quality = mf.quality_enabled(selection)
-    name = os.path.basename(path)
     have = sorted(set(int(c) for c in cyc))
     todo = have if cycles is None else [c for c in have if c in set(cycles)]
     out = {'rows': [], 'columns': mf.all_columns(families), 'flags': [], 'errors': [],

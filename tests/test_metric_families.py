@@ -154,7 +154,7 @@ def test_normalize_keeps_known_drops_unknown():
     assert 'gone' not in sel['families']
     assert sel['families']['onset']['variants']['ksigma']['params'] == {'ks': [3], 'min_run': None, 'window': None}
     assert sel['families']['charge'] == mf.default_selection()['families']['charge']
-    assert mf.normalize_selection(None) == mf.default_selection()
+    assert mf.normalize_selection(None) == mf.normalize_selection(mf.default_selection())
 
 
 def test_parse_param():
@@ -581,17 +581,46 @@ def two_slope_cycle(n=5001):
     return mf.Curve(E=E, I=I, t=np.arange(n) * 0.1)
 
 
-def test_tafel_window_by_reaction():
-    p = {'window': [1.44, 1.49], 'window_uor': [1.40, 1.43], 'uor_names': ['UOS', 'UOR']}
-    assert mf.tafel_window_for('Acetate_D_23294_UOS-night_N.mpt', p) == ((1.40, 1.43), 'UOR')
-    assert mf.tafel_window_for('Acetate_C_35689_UAL-UOR-day_A.mpt', p) == ((1.40, 1.43), 'UOR')
-    assert mf.tafel_window_for('Acetate_C_35684_UAL-ACT-night_N.mpt', p) == ((1.44, 1.49), 'OER')
-    assert mf.tafel_window_for('x.mpt', {**p, 'uor_names': []}) == ((1.44, 1.49), 'OER')
-    sel = _act_sel()
-    sel['families']['activity']['variants']['tafel']['params'].update(window_uor=[1.40, 1.43])
-    fam = mf.build_families(sel)
+def test_group_of_file():
+    sel = mf.default_selection()
+    assert mf.group_of('Acetate_D_23294_UOS-night_N.mpt', sel) == 'UOR'
+    assert mf.group_of('C:/data/Acetate_C_35689_UAL-UOR-day_A.mpt', sel) == 'UOR'
+    assert mf.group_of('Acetate_C_35684_UAL-ACT-night_N.mpt', sel) == 'OER'
+    n = mf.normalize_selection(sel)
+    n['uor']['names'] = ['urea']
+    assert mf.group_of('x_UOS_y.mpt', n) == 'OER' and mf.group_of('x_Urea_y.mpt', n) == 'UOR'
+    n['uor']['names'] = []
+    assert mf.group_of('x_UOS_y.mpt', n) == 'OER'
+
+
+def test_uor_values_default_to_oer_and_tafel_window():
+    sel = mf.default_selection()
+    sel['families']['fixedE']['variants']['targets']['params']['targets'] = [1.45]   # a preset
+    n = mf.normalize_selection(sel)
+    u = n['uor']['families']
+    assert u['fixedE']['variants']['targets']['params']['targets'] == [1.45]   # copied
+    assert u['activity']['variants']['tafel']['params']['window'] == [1.40, 1.48]  # UOR default
+    assert n['families']['activity']['variants']['tafel']['params']['window'] == [1.44, 1.49]
+    assert n['uor']['names'] == ['UOS', 'UOR']
+    assert mf.normalize_selection(n) == n                      # stable
+
+
+def test_old_tafel_uor_settings_are_taken_over():
+    old = {'families': {'activity': {'variants': {'tafel': {'params': {
+        'window': [1.44, 1.49], 'window_uor': [1.40, 1.43], 'uor_names': ['UOS', 'urea']}}}}}}
+    n = mf.normalize_selection(old)
+    assert n['uor']['names'] == ['UOS', 'urea']
+    assert n['uor']['families']['activity']['variants']['tafel']['params']['window'] == [1.40, 1.43]
+    assert 'window_uor' not in n['families']['activity']['variants']['tafel']['params']
+
+
+def test_each_group_its_own_values():
+    sel = mf.normalize_selection(_act_sel())
+    sel['families']['activity']['variants']['tafel']['params']['window'] = [1.44, 1.49]
+    sel['uor']['families']['activity']['variants']['tafel']['params']['window'] = [1.40, 1.43]
     out = {}
     for name in ('Acetate_C_1_UAL-ACT-night_N.mpt', 'Acetate_D_2_UOS-night_N.mpt'):
+        fam = mf.build_families(mf.selection_for(sel, name))
         c = two_slope_cycle()
         ctx = mf.CycleContext(file=name, cycle=1, curves={'raw': c, 'corr': c})
         out[name] = mf.analyze_cycle(ctx, fam)['act_tafel_bwd_mVdec_raw']
@@ -599,8 +628,23 @@ def test_tafel_window_by_reaction():
     assert abs(out['Acetate_D_2_UOS-night_N.mpt'] - 60) < 0.5          # UOR window: lower line
 
 
+def test_columns_are_the_union_of_both_groups():
+    sel = mf.normalize_selection(mf.default_selection())
+    sel['families']['onset']['variants']['abs']['on'] = True
+    sel['families']['onset']['variants']['abs']['params']['thresholds_mA'] = [0.01]
+    sel['uor']['families']['onset']['variants']['abs']['params']['thresholds_mA'] = [0.05]
+    cols = mf.selection_columns(sel)
+    i, j = cols.index('onset_abs0p01mA_raw'), cols.index('onset_abs0p05mA_raw')
+    assert abs(j - i) <= 2 and len(cols) == len(set(cols))     # side by side, no duplicates
+    uor_cols = mf.all_columns(mf.build_families(mf.selection_for(sel, 'a_UOS_b.mpt')))
+    assert 'onset_abs0p05mA_raw' in uor_cols and 'onset_abs0p01mA_raw' not in uor_cols
+    # a file's selection: only its group's columns
+    assert mf.selection_columns(mf.selection_for(sel, 'a_ACT_b.mpt')) == \
+        mf.all_columns(mf.build_families(mf.selection_for(sel, 'a_ACT_b.mpt')))
+
+
 def test_words_param():
-    spec = mf.ACTIVITY.variants[1].param_spec['uor_names']
+    spec = mf.ParamSpec('names', 'words')
     assert mf.parse_param(spec, 'UOS, UOR ;urea') == ['UOS', 'UOR', 'urea']
     assert mf.parse_param(spec, mf.format_param(spec, ['UOS', 'UOR'])) == ['UOS', 'UOR']
     assert mf.parse_param(spec, '') == []

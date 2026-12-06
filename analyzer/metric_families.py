@@ -23,6 +23,7 @@ Step 1 of that plan (this file): the existing parameters only, with exactly
 the column names, order and values of the program before the refactor.
 """
 
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
@@ -1251,15 +1252,6 @@ def top_of_scan(E, I, n_steps=2.0):
     return float(np.mean(y[m])), float(top)
 
 
-def tafel_window_for(file_name, params):
-    """(window, 'UOR' or 'OER') for a file: the UOR window when the file
-    name contains one of params['uor_names'] (e.g. UOS, UOR), else the OER
-    window."""
-    low = (file_name or '').lower()
-    if params.get('window_uor') and any(w.lower() in low for w in params.get('uor_names') or []):
-        return tuple(params['window_uor']), 'UOR'
-    return tuple(params['window']), 'OER'
-
 
 def _br(v):
     return _BR.get(v.params.get('branch') or 'forward', 'fwd')
@@ -1283,7 +1275,7 @@ def _act_compute(ctx, v, curve):
                                      branch=v.params.get('branch') or 'forward')
         return {f'act_E_at_{_ekey(x)}mA_{_br(v)}_{curve}': res[x] for x in xs}
     if v.key == 'tafel':
-        win, _reaction = tafel_window_for(ctx.file, v.params)
+        win = tuple(v.params['window'])
         b, r2, _n = tafel_fit(c.E, c.I, *win, branch=v.params.get('branch') or 'backward')
         return {f'act_tafel_{_br(v)}_mVdec_{curve}': b, f'act_tafel_{_br(v)}_R2_{curve}': r2}
     if v.key == 'top':
@@ -1313,8 +1305,7 @@ ACTIVITY = MetricFamily(
                              'value; blank if the scan never gets there.'),
                     'min_run': _MIN_RUN_SPEC}),
         Variant('tafel', 'Tafel slope',
-                params={'window': [1.44, 1.49], 'window_uor': [1.40, 1.48],
-                        'uor_names': ['UOS', 'UOR'], 'branch': 'backward'},
+                params={'window': [1.44, 1.49], 'branch': 'backward'},
                 param_spec={
                     'branch': ParamSpec(
                         'Sweep', 'choice', options=BRANCHES,
@@ -1323,20 +1314,12 @@ ACTIVITY = MetricFamily(
                              'the backward sweep the nickel is already oxidized. Shown in the '
                              'column name (_fwd / _bwd).'),
                     'window': ParamSpec(
-                        'Tafel window, OER (V vs RHE)', 'range',
-                        help='For measurements without urea. Straight line of E against '
-                             'log10(I) on that sweep here (positive currents only): slope in '
-                             'mV/decade and R^2. A low R^2 means the window is not a Tafel '
-                             'region. Try windows with the Test button.'),
-                    'window_uor': ParamSpec(
-                        'Tafel window, UOR (V vs RHE)', 'range',
-                        help='For measurements with urea (see the next field). UOR and OER '
-                             'have their straight stretches at different potentials.'),
-                    'uor_names': ParamSpec(
-                        'UOR measurements: names containing', 'words',
-                        help='A file whose name contains any of these (comma separated) uses '
-                             'the UOR window; every other file the OER window. Default: UOS, '
-                             'UOR.')}),
+                        'Tafel window (V vs RHE)', 'range',
+                        help='Straight line of E against log10(I) on that sweep here (positive '
+                             'currents only): slope in mV/decade and R^2. A low R^2 means the '
+                             'window is not a Tafel region. UOR and OER have their straight '
+                             'stretches at different potentials: set it in each tab. Try '
+                             'windows with Show or Test.')}),
         Variant('top', 'Current at the top of the scan'),
     ],
     compute=_act_compute, columns=_act_columns,
@@ -1603,6 +1586,24 @@ import datetime as _datetime
 FAMILY_BY_KEY = {f.key: f for f in METRIC_FAMILIES}
 
 
+# OER and UOR measurements are analyzed with the same families, variants
+# and curves (what is on), each with its own settings values: the
+# selection's 'families' hold the OER values, its 'uor' block the names that
+# make a file a UOR measurement and the UOR values:
+#
+#   "uor": {"names": ["UOS", "UOR"],
+#           "families": {"<family>": {"variants": {"<variant>": {"params": {...}}}}}}
+#
+# A selection without a 'uor' block (older presets and settings records)
+# gets the OER values for UOR, except where UOR_DEFAULTS differ, and the
+# Tafel slope's former 'window_uor' and 'uor_names' settings.
+
+GROUPS = ('OER', 'UOR')
+UOR_NAMES = ['UOS', 'UOR']
+# UOR values that differ from the OER defaults: {(family, variant): {param: value}}
+UOR_DEFAULTS = {('activity', 'tafel'): {'window': [1.40, 1.48]}}
+
+
 def default_selection(families=None):
     """Every family and variant with the values used so far (the Default preset)."""
     families = METRIC_FAMILIES if families is None else families
@@ -1613,6 +1614,9 @@ def default_selection(families=None):
             'variants': {v.key: {'on': bool(v.default_on), 'params': _copy.deepcopy(v.params)}
                          for v in fam.variants},
         } for fam in families}}
+    # no 'uor' block: normalize_selection gives UOR the OER values (and
+    # UOR_DEFAULTS), so a selection made by editing 'families' (a preset)
+    # sets both groups
 
 
 def normalize_selection(sel, families=None):
@@ -1638,7 +1642,67 @@ def normalize_selection(sel, families=None):
             for name, val in (sv.get('params') or {}).items():
                 if name in dv['params']:
                     dv['params'][name] = _copy.deepcopy(val)
+    _normalize_uor(sel if isinstance(sel, dict) else {}, out, families)
     return out
+
+
+def _normalize_uor(src, out, families):
+    """out['uor'] from src: the UOR values on top of the OER ones (and the
+    UOR defaults); a selection without a 'uor' block also takes over the
+    Tafel slope's former window_uor / uor_names settings."""
+    su = src.get('uor') if isinstance(src.get('uor'), dict) else None
+    old_tafel = (((src.get('families') or {}).get('activity') or {}).get('variants') or {}) \
+        .get('tafel', {}).get('params') or {}
+    names = su.get('names') if su and isinstance(su.get('names'), list) else \
+        old_tafel.get('uor_names') if isinstance(old_tafel.get('uor_names'), list) else UOR_NAMES
+    u = {'names': [str(x).strip() for x in names if str(x).strip()], 'families': {}}
+    for fam in families:
+        fu = u['families'][fam.key] = {'variants': {}}
+        for v in fam.variants:
+            params = _copy.deepcopy(out['families'][fam.key]['variants'][v.key]['params'])
+            if su is None:
+                params.update(_copy.deepcopy(UOR_DEFAULTS.get((fam.key, v.key), {})))
+                if fam.key == 'activity' and v.key == 'tafel' and old_tafel.get('window_uor'):
+                    params['window'] = list(old_tafel['window_uor'])
+            else:
+                given = (((su.get('families') or {}).get(fam.key) or {}).get('variants') or {}) \
+                    .get(v.key, {}).get('params') or {}
+                for name, val in given.items():
+                    if name in params:
+                        params[name] = _copy.deepcopy(val)
+                for name, val in UOR_DEFAULTS.get((fam.key, v.key), {}).items():
+                    if name not in given:
+                        params[name] = _copy.deepcopy(val)
+            fu['variants'][v.key] = {'params': params}
+    out['uor'] = u
+
+
+def group_of(file_name, sel):
+    """'UOR' if the file name contains one of the selection's UOR names
+    (case ignored), else 'OER'."""
+    low = os.path.basename(str(file_name or '')).lower()
+    names = (sel.get('uor') or {}).get('names') if isinstance(sel, dict) and 'uor' in sel \
+        else normalize_selection(sel)['uor']['names']
+    return 'UOR' if any(w.lower() in low for w in names or []) else 'OER'
+
+
+def group_selection(sel, group):
+    """The selection with the settings of one group ('OER' or 'UOR') in
+    'families', ready for build_families; without the 'uor' block."""
+    n = normalize_selection(sel)
+    out = {'families': n['families'], 'group': group}
+    if group == 'UOR':
+        for fk, f in n['uor']['families'].items():
+            for vk, v in f['variants'].items():
+                out['families'][fk]['variants'][vk]['params'] = v['params']
+    return out
+
+
+def selection_for(sel, file_name):
+    """The selection to analyze one file with: its group's settings."""
+    if isinstance(sel, dict) and 'group' in sel and 'uor' not in sel:
+        return sel                    # already one group's
+    return group_selection(sel, group_of(file_name, sel))
 
 
 def build_families(sel, families=None):
@@ -1664,7 +1728,23 @@ def build_families(sel, families=None):
 
 
 def selection_columns(sel):
-    return all_columns(build_families(sel))
+    """Every column the selection can give: the OER columns, and after each
+    of them the UOR columns that differ (e.g. other thresholds), so a table
+    of OER and UOR files has one column set."""
+    if isinstance(sel, dict) and 'group' in sel and 'uor' not in sel:
+        return all_columns(build_families(sel))
+    oer = all_columns(build_families(group_selection(sel, 'OER')))
+    uor = all_columns(build_families(group_selection(sel, 'UOR')))
+    out = list(oer)
+    prev = None
+    for c in uor:
+        if c in out:
+            prev = c
+            continue
+        pos = out.index(prev) + 1 if prev is not None else len(ID_COLUMNS)
+        out.insert(pos, c)
+        prev = c
+    return out
 
 
 def same_selection(a, b):
@@ -1824,8 +1904,10 @@ def settings_record(selection, preset, run_settings, columns, files, n_rows, ver
 def shared_settings(sel):
     """Settings of one family that other families use, for CycleContext:
     the capacitive window, and the peak windows when they are set in the
-    Metrics panel (otherwise the program's own windows apply)."""
-    fams = normalize_selection(sel)['families']
+    Metrics panel (otherwise the program's own windows apply). For a full
+    selection, the OER values; pass selection_for(sel, file) for a file."""
+    fams = (sel['families'] if isinstance(sel, dict) and 'group' in sel and 'uor' not in sel
+            else normalize_selection(sel)['families'])
     out = {'cap_window': tuple(fams['capacitive']['variants']['mean']['params']['window'])}
     pos = fams['peaks']['variants']['positions']['params']
     if pos.get('an_window'):
