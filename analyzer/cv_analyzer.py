@@ -3133,7 +3133,10 @@ class MetricsDialog(tk.Toplevel):
         self.transient(app.root)
         self.preset_name = app.metric_preset
         self.vars = {}       # (fam, 'on') / (fam, 'curve', c) / (fam, variant, 'on') -> BooleanVar
-        self.params = {}     # (fam, variant, name) -> StringVar
+        # settings values: one set per measurement group ('OER', 'UOR'); the
+        # widgets show the set of the current tab (self.group)
+        self.pvars = {g: {} for g in mf.GROUPS}   # group -> (fam, variant, name) -> StringVar
+        self.group = 'OER'
         self.entries = {}    # (fam, variant, name) -> Entry
         self.cards = {}      # (fam, variant) -> (LabelFrame, [widgets])
         self.fam_widgets = {}  # fam -> widgets disabled while the family is off
@@ -3143,13 +3146,64 @@ class MetricsDialog(tk.Toplevel):
         self._filling = False
 
         self._build_top()
+        self._build_group_bar()
         self._build_body()
         self._build_bottom()
         self._fill(app.metric_selection)
         self._show(mf.METRIC_FAMILIES[0].key)
         self.grab_set()
 
+    @property
+    def params(self):
+        """(fam, variant, name) -> StringVar of the tab shown now."""
+        return self.pvars[self.group]
+
     # ---------------- layout ----------------
+    def _build_group_bar(self):
+        """OER / UOR tabs: the same parameters, each with its own settings."""
+        bar = tk.Frame(self, bg='#eef3fa', padx=8, pady=5)
+        bar.pack(fill='x', padx=10, pady=(0, 6))
+        tk.Label(bar, text="Settings for:", bg='#eef3fa',
+                 font=('TkDefaultFont', 9, 'bold')).pack(side='left')
+        self.group_var = tk.StringVar(value='OER')
+        for g, text in (('OER', 'OER measurements'), ('UOR', 'UOR measurements')):
+            tk.Radiobutton(bar, text=text, value=g, variable=self.group_var, indicatoron=0,
+                           padx=10, pady=2, selectcolor='#c9dcf2',
+                           command=lambda: self._set_group(self.group_var.get())
+                           ).pack(side='left', padx=(6, 0))
+        tk.Label(bar, text="   UOR = file names containing", bg='#eef3fa').pack(side='left')
+        self.uor_names_var = tk.StringVar(value=', '.join(mf.UOR_NAMES))
+        tk.Entry(bar, textvariable=self.uor_names_var, width=16).pack(side='left', padx=(4, 0))
+        self.uor_names_var.trace_add('write', lambda *_: self._changed())
+        tk.Button(bar, text="Copy these settings to the other tab",
+                  command=self._copy_to_other_group).pack(side='right')
+        self.group_info = tk.Label(bar, text="", bg='#eef3fa', fg=self.GREY)
+        self.group_info.pack(side='right', padx=(0, 8))
+
+    def _set_group(self, g):
+        """Show and edit the settings of group g: rebind every field."""
+        self.group = g
+        self.group_var.set(g)
+        for key, w in self.entries.items():
+            sv = self.pvars[g][key]
+            if isinstance(w, tk.Checkbutton):
+                w.config(variable=sv)
+            else:
+                w.config(textvariable=sv)
+        self._changed()
+
+    def _copy_to_other_group(self):
+        other = 'UOR' if self.group == 'OER' else 'OER'
+        if not messagebox.askyesno("Metrics", f"Copy every setting of the {self.group} tab to "
+                                              f"the {other} tab (its values are replaced)?",
+                                   parent=self):
+            return
+        self._filling = True
+        for key, sv in self.pvars[self.group].items():
+            self.pvars[other][key].set(sv.get())
+        self._filling = False
+        self._changed()
+
     def _build_top(self):
         top = tk.Frame(self); top.pack(fill='x', padx=10, pady=(10, 6))
         tk.Label(top, text="Preset:").pack(side='left')
@@ -3283,7 +3337,10 @@ class MetricsDialog(tk.Toplevel):
             row = tk.Frame(card); row.pack(fill='x', pady=(2, 0))
             lab = tk.Label(row, text=spec.label + ":", anchor='w')
             lab.pack(side='left')
-            sv = self.params[(fam.key, var.key, name)] = tk.StringVar()
+            for g in mf.GROUPS:
+                v_g = self.pvars[g][(fam.key, var.key, name)] = tk.StringVar()
+                v_g.trace_add('write', lambda *_: self._changed())
+            sv = self.params[(fam.key, var.key, name)]
             if spec.kind == 'bool':      # yes / no: a checkbox on the same variable
                 ent = tk.Checkbutton(row, variable=sv, onvalue='yes', offvalue='no')
                 ent.pack(side='left', padx=(2, 0))
@@ -3297,7 +3354,6 @@ class MetricsDialog(tk.Toplevel):
                 ent.pack(side='left', padx=(6, 0), fill='x', expand=True)
             elif spec.kind not in ('bool', 'choice'):
                 ent.pack(side='left', padx=(6, 0))
-            sv.trace_add('write', lambda *_: self._changed())
             self.entries[(fam.key, var.key, name)] = ent
             inner_widgets += [lab, ent]
             if spec.help:
@@ -3361,34 +3417,54 @@ class MetricsDialog(tk.Toplevel):
             for var in fam.variants:
                 sv = s['variants'][var.key]
                 self.vars[(fam.key, var.key, 'on')].set(sv['on'])
+                uv = sel['uor']['families'][fam.key]['variants'][var.key]
                 for name, spec in var.param_spec.items():
-                    self.params[(fam.key, var.key, name)].set(
+                    self.pvars['OER'][(fam.key, var.key, name)].set(
                         mf.format_param(spec, sv['params'][name]))
+                    self.pvars['UOR'][(fam.key, var.key, name)].set(
+                        mf.format_param(spec, uv['params'][name]))
+        self.uor_names_var.set(', '.join(sel['uor']['names']))
         self._filling = False
         self._changed()
 
     def _read(self):
-        """(selection, errors). errors: {(fam, variant, name) or (fam,): message}.
-        Settings of a family or variant that is off are not checked."""
+        """(selection, errors). The selection holds the OER settings in
+        'families' and the UOR settings in its 'uor' block. errors:
+        {(fam, variant, name) or (fam,): message} for the tab shown now,
+        {(fam, variant, name, group): message} for the other tab. Settings
+        of a family or variant that is off are not checked."""
         sel = mf.default_selection()
+        names = [w.strip() for w in re.split(r'[,;]', self.uor_names_var.get()) if w.strip()]
+        sel['uor'] = {'names': names, 'families': {}}
         errors = {}
         for fam in mf.METRIC_FAMILIES:
             s = sel['families'][fam.key]
             s['on'] = self.vars[(fam.key, 'on')].get()
             s['curves'] = [c for c in fam.curves if self.vars[(fam.key, 'curve', c)].get()]
+            uf = sel['uor']['families'][fam.key] = {'variants': {}}
             for var in fam.variants:
                 sv = s['variants'][var.key]
                 sv['on'] = self.vars[(fam.key, var.key, 'on')].get()
-                for name, spec in var.param_spec.items():
-                    try:
-                        sv['params'][name] = mf.parse_param(
-                            spec, self.params[(fam.key, var.key, name)].get())
-                    except ValueError as e:
-                        if s['on'] and sv['on']:
-                            errors[(fam.key, var.key, name)] = f"{fam.label} - {spec.label}: {e}"
+                uparams = uf['variants'][var.key] = {'params': dict(sv['params'])}
+                for g, target in (('OER', sv['params']), ('UOR', uparams['params'])):
+                    for name, spec in var.param_spec.items():
+                        try:
+                            target[name] = mf.parse_param(
+                                spec, self.pvars[g][(fam.key, var.key, name)].get())
+                        except ValueError as e:
+                            if s['on'] and sv['on']:
+                                key = ((fam.key, var.key, name) if g == self.group
+                                       else (fam.key, var.key, name, g))
+                                errors[key] = (f"{'' if g == self.group else g + ' tab: '}"
+                                               f"{fam.label} - {spec.label}: {e}")
             if s['on'] and not s['curves']:
                 errors[(fam.key,)] = f"{fam.label}: tick at least one curve, or switch the family off"
         return sel, errors
+
+    def _n_group_differences(self):
+        """How many settings differ between the OER and UOR tabs."""
+        return sum(1 for k, sv in self.pvars['OER'].items()
+                   if sv.get().replace(' ', '') != self.pvars['UOR'][k].get().replace(' ', ''))
 
     def _changed(self):
         if self._filling:
@@ -3413,7 +3489,7 @@ class MetricsDialog(tk.Toplevel):
             # columns of this family alone
             one = dict(sel)
             one = {'families': {k: (v if k == fam.key else {**v, 'on': False})
-                                for k, v in sel['families'].items()}}
+                                for k, v in sel['families'].items()}, 'uor': sel['uor']}
             cols = mf.selection_columns(one)[len(mf.ID_COLUMNS):] if fam.key not in bad_fams else []
             box = '☑' if fon else '☐'
             mark = '⚠ ' if fam.key in bad_fams else ''
@@ -3435,6 +3511,9 @@ class MetricsDialog(tk.Toplevel):
             t.config(height=min(10, max(2, len(",  ".join(cols)) // 52 + 1)), state="disabled")
             self.col_title[fam.key].config(text=f"Columns it will export ({len(cols) if fon else 0})")
 
+        nd = self._n_group_differences()
+        self.group_info.config(text=("OER and UOR settings are the same" if not nd else
+                                     f"{nd} setting(s) differ between OER and UOR"))
         self.btn_delete.config(state='disabled' if self.preset_name in mf.BUILTIN_PRESETS
                                else 'normal')
         if errors:
@@ -3546,9 +3625,11 @@ class MetricsDialog(tk.Toplevel):
                                         "the test runs on a few of its files.",
                                 parent=self)
             return
-        families = mf.build_families(sel)
+        # each file with its group's settings (OER / UOR)
+        fam_by_group = {g: mf.build_families(mf.group_selection(sel, g)) for g in mf.GROUPS}
+        cols_by_group = {g: set(mf.all_columns(f)) for g, f in fam_by_group.items()}
         if cols is None:
-            cols = [c for c in mf.all_columns(families) if c not in mf.ID_COLUMNS]
+            cols = [c for c in mf.selection_columns(sel) if c not in mf.ID_COLUMNS]
         settings = self._test_settings()
         smoother = lambda y: self.app._maybe_smooth(y, for_what='derivatives')
         self.config(cursor='watch')
@@ -3577,7 +3658,10 @@ class MetricsDialog(tk.Toplevel):
                                                 settings, sel, smoother=smoother)
                     if ctx is None:
                         continue
-                    rows.append(mf.analyze_cycle(ctx, families))
+                    g = mf.group_of(p, sel)
+                    row = mf.analyze_cycle(ctx, fam_by_group[g])
+                    row['_cols'], row['_group'] = cols_by_group[g], g
+                    rows.append(row)
                     flags += [(ctx.file, c, k, s, d) for k, s, d in ctx.flags
                               if s in cols or k == 'few_points']
         finally:
@@ -3615,28 +3699,36 @@ class MetricsDialog(tk.Toplevel):
         if not n:
             txt.insert('end', "No cycle could be analyzed.\n", 'bad')
             return
-        filled = {c: int(np.isfinite(np.array([r.get(c, np.nan) for r in rows], dtype=float)).sum())
-                  for c in cols}
+        # a column counts the cycles of the measurement group(s) that have it
+        # (OER and UOR settings can give different columns)
+        rows_for = {c: [r for r in rows if c in r.get('_cols', (c,))] for c in cols}
+        n_of = {c: len(rows_for[c]) for c in cols}
+        n_grp = {g: sum(1 for r in rows if r.get('_group') == g) for g in mf.GROUPS}
+        txt.insert('end', f"OER cycles: {n_grp['OER']}, UOR cycles: {n_grp['UOR']} "
+                          f"(each analyzed with its tab's settings).\n\n")
+        filled = {c: int(np.isfinite(np.array([r.get(c, np.nan) for r in rows_for[c]],
+                                              dtype=float)).sum()) for c in cols}
         if len(cols) > 1:
-            full = sum(1 for c in cols if filled[c] == n)
-            low = sum(1 for c in cols if filled[c] < n / 2)
+            full = sum(1 for c in cols if filled[c] == n_of[c])
+            low = sum(1 for c in cols if filled[c] < n_of[c] / 2)
             txt.insert('end', f"{len(cols)} columns: {full} always filled, "
                               f"{len(cols) - full - low} sometimes blank, "
                               f"{low} blank in more than half of the cycles."
                               + (" Least filled first." if weakest_first else "") + "\n\n",
                        'bold')
-        if weakest_first:
-            cols = sorted(cols, key=lambda c: filled[c])   # stable: panel order among equals
+        if weakest_first:   # stable: panel order among equals
+            cols = sorted(cols, key=lambda c: filled[c] / n_of[c] if n_of[c] else 1.0)
         txt.insert('end', f"{'column':<34}{'filled':>9}{'%':>6}{'median':>12}{'min':>12}"
                           f"{'max':>12}   blank in\n", 'bold')
         for c in cols:
-            v = np.array([r.get(c, np.nan) for r in rows], dtype=float)
+            rc, nc = rows_for[c], max(1, n_of[c])
+            v = np.array([r.get(c, np.nan) for r in rc], dtype=float)
             fin = v[np.isfinite(v)]
-            blank = [f"{r['file'][:22]} c{r['cycle']}" for r, x in zip(rows, v) if not np.isfinite(x)]
+            blank = [f"{r['file'][:22]} c{r['cycle']}" for r, x in zip(rc, v) if not np.isfinite(x)]
             stats = (f"{np.median(fin):>12.5g}{fin.min():>12.5g}{fin.max():>12.5g}" if fin.size
                      else f"{'-':>12}{'-':>12}{'-':>12}")
-            tag = 'good' if fin.size == n else ('bad' if fin.size < n / 2 else '')
-            txt.insert('end', f"{c:<34}{f'{fin.size}/{n}':>9}{100 * fin.size / n:>5.0f}%{stats}   "
+            tag = 'good' if fin.size == n_of[c] else ('bad' if fin.size < n_of[c] / 2 else '')
+            txt.insert('end', f"{c:<34}{f'{fin.size}/{n_of[c]}':>9}{100 * fin.size / nc:>5.0f}%{stats}   "
                               + (", ".join(blank[:4]) + (" …" if len(blank) > 4 else "")) + "\n",
                        tag)
         txt.insert('end', "\n")
@@ -3652,8 +3744,8 @@ class MetricsDialog(tk.Toplevel):
             for c in cols:
                 cells = []
                 for gname in groups:
-                    v = np.array([r.get(c, np.nan) for r in rows if meas_of(r['file']) == gname],
-                                 dtype=float)
+                    v = np.array([r.get(c, np.nan) for r in rows_for[c]
+                                  if meas_of(r['file']) == gname], dtype=float)
                     k = int(np.isfinite(v).sum())
                     cells.append(f"{k}/{v.size} {100 * k / v.size:3.0f}%" if v.size else "-")
                 txt.insert('end', f"{c:<34}" + "".join(f"{x:>18}" for x in cells) + "\n")
@@ -3662,10 +3754,11 @@ class MetricsDialog(tk.Toplevel):
         # files with the most blanks
         per_file = {}
         for r in rows:
-            nb = sum(1 for c in cols if not np.isfinite(float(r.get(c, np.nan))))
+            mine = [c for c in cols if c in r.get('_cols', (c,))]
+            nb = sum(1 for c in mine if not np.isfinite(float(r.get(c, np.nan))))
             per_file.setdefault(r['file'], [0, 0])
             per_file[r['file']][0] += nb
-            per_file[r['file']][1] += len(cols)
+            per_file[r['file']][1] += len(mine)
         worst = sorted(((b, t, f) for f, (b, t) in per_file.items() if b), reverse=True)
         if len(per_file) > 1:
             txt.insert('end', f"Files with blanks: {len(worst)}/{len(per_file)}", 'bold')
@@ -3828,8 +3921,29 @@ class ShowWindow(tk.Toplevel):
         self.canvas.get_tk_widget().pack(fill='both', expand=True)
 
         # right, top: the experiments, worst fit first
-        tk.Label(right, text="Experiments - worst fit first (Ctrl / Shift to select several)",
+        tk.Label(right, text="Experiments, worst fit first (Ctrl / Shift to select several)",
                  font=('TkDefaultFont', 9, 'bold'), anchor='w').pack(fill='x')
+        vf = tk.Frame(right); vf.pack(fill='x', pady=(2, 2))
+        tk.Label(vf, text="Show:").pack(side='left')
+        self.view_group = metrics.group
+        self.view_var = tk.StringVar(value=self.view_group)
+        for g in mf.GROUPS:
+            tk.Radiobutton(vf, text=g, value=g, variable=self.view_var, indicatoron=0, padx=8,
+                           selectcolor='#c9dcf2',
+                           command=lambda: self._set_view_group(self.view_var.get())
+                           ).pack(side='left', padx=(4, 0))
+        tk.Label(vf, text="   Cycles:").pack(side='left')
+        # several numbers of cycles can be ticked; none ticked = any number
+        self._ncyc_pick = set()
+        self._ncyc_vars = {}
+        self.ncyc_btn = tk.Menubutton(vf, text=self.ALL_CYCLES, relief='raised', width=24,
+                                      anchor='w', indicatoron=True)
+        self.ncyc_menu = tk.Menu(self.ncyc_btn, tearoff=False)
+        self.ncyc_btn.config(menu=self.ncyc_menu)
+        self.ncyc_btn.pack(side='left', padx=(4, 0))
+        # the Metrics tab and the experiments shown go together
+        self._group_trace = metrics.group_var.trace_add(
+            'write', lambda *_: self.after_idle(self._set_view_group, metrics.group_var.get()))
         lf = tk.Frame(right); lf.pack(fill='x')
         cols = ('fit', 'filled', 'warn', 'noise')
         self.tree = ttk.Treeview(lf, columns=cols, height=9, selectmode='extended')
@@ -3871,15 +3985,27 @@ class ShowWindow(tk.Toplevel):
         self._cache = {}                         # (path, cycle) -> ({col: value}, warned)
         self._scores = {}                        # path -> fit_score dict
         self._state = None                       # the settings now (see _read_state)
+        self._ncyc = {}                          # path -> number of cycles in the file
+        if sample:
+            for p_, f_ in sample['files'].items():
+                self._ncyc[p_] = len(f_.get('cycles_all') or f_['data'])
         self._gen = 0
         self.draw_path = None
+        self.tree.tag_configure('group', font=('TkDefaultFont', 9, 'bold'), background='#eef3fa')
+        for g in mf.GROUPS:
+            self.tree.insert('', 'end', iid=self.GROUP_ROW + g, text=f"{g} measurements",
+                             values=('', '', '', ''), open=True, tags=('group',))
         for p in self.files:
-            self.tree.insert('', 'end', iid=p, text=os.path.basename(p), values=('…', '', '', ''))
+            self.tree.insert(self.GROUP_ROW + 'OER', 'end', iid=p, text=os.path.basename(p),
+                             values=('…', '', '', ''))
+        self._set_tune_group(self.view_group)
+        self._update_cycle_choices()
+        self._regroup(self.metrics._read()[0])
         if not self.files:
             self._message("Open a folder with data first (Open Folder in the main window), or "
                           "load a test sample (Test sample… in the Metrics panel).", bad=True)
             return
-        self.tree.selection_set(self.files[0])   # -> _selection_changed -> redraw
+        self._show_first()
 
     # ---------- tuning: the variant's settings, linked to the Metrics form ----------
     STEPS_MV = ('5', '10', '20', '50')
@@ -3892,9 +4018,11 @@ class ShowWindow(tk.Toplevel):
         the window. The drawing is redone shortly after a change."""
         spec = self.var.param_spec
         self._tune_traces = []
+        self._tune_widgets = {}
         self._auto_job = None
-        self._tune_start = {name: self.metrics.params[(self.fam.key, self.var.key, name)].get()
-                            for name in spec}
+        self.tune_group = 'OER'
+        self._tune_start = {(g, name): self._pvar(g, name).get()
+                            for g in mf.GROUPS for name in spec}
         box = tk.LabelFrame(self, text="Tune (edits the Metrics form; Apply there to use it in "
                                        "the analysis)", padx=6, pady=2)
         box.pack(fill='x', padx=8, pady=(0, 4))
@@ -3909,17 +4037,24 @@ class ShowWindow(tk.Toplevel):
         ttk.Combobox(top, textvariable=self.step_var, values=self.STEPS_MV, width=4,
                      state='readonly').pack(side='left', padx=(4, 0))
         tk.Button(top, text="Undo changes", command=self._tune_undo).pack(side='right')
+        tk.Label(top, text="   values of the").pack(side='left')
+        self.tune_group_label = tk.Label(top, text="OER", font=('TkDefaultFont', 9, 'bold'))
+        self.tune_group_label.pack(side='left', padx=(4, 0))
+        tk.Label(top, text="tab (the experiments shown on the right)",
+                 fg=MetricsDialog.GREY).pack(side='left', padx=(4, 0))
         for name, sp in spec.items():
-            sv = self.metrics.params[(self.fam.key, self.var.key, name)]
+            sv = self._pvar('OER', name)
             row = tk.Frame(box); row.pack(fill='x', pady=1)
             tk.Label(row, text=sp.label + ":", width=34, anchor='w').pack(side='left')
             if sp.kind == 'bool':
-                tk.Checkbutton(row, variable=sv, onvalue='yes', offvalue='no').pack(side='left')
+                w = tk.Checkbutton(row, variable=sv, onvalue='yes', offvalue='no')
             elif sp.kind == 'choice':
-                ttk.Combobox(row, textvariable=sv, values=list(sp.options), state='readonly',
-                             width=12).pack(side='left')
+                w = ttk.Combobox(row, textvariable=sv, values=list(sp.options), state='readonly',
+                                 width=12)
             else:
-                tk.Entry(row, textvariable=sv, width=30 if sp.kind == 'numbers' else 14).pack(side='left')
+                w = tk.Entry(row, textvariable=sv, width=30 if sp.kind == 'numbers' else 14)
+            w.pack(side='left')
+            self._tune_widgets[name] = w
             if sp.kind in ('range', 'range_auto'):
                 for txt, lo, hi, tip in (('<', -1, -1, 'shift down'), ('>', 1, 1, 'shift up'),
                                          ('-', 1, -1, 'narrow'), ('+', -1, 1, 'widen')):
@@ -3929,7 +4064,26 @@ class ShowWindow(tk.Toplevel):
                 if sp.kind == 'range_auto':
                     tk.Label(row, text=" (empty = " + self._auto_source(name) + ")",
                              fg=MetricsDialog.GREY, font=('TkDefaultFont', 8)).pack(side='left')
-            self._tune_traces.append((sv, sv.trace_add('write', lambda *_: self._tune_changed())))
+            for g in mf.GROUPS:
+                v_g = self._pvar(g, name)
+                self._tune_traces.append((v_g, v_g.trace_add('write',
+                                                             lambda *_: self._tune_changed())))
+
+    def _pvar(self, group, name):
+        return self.metrics.pvars[group][(self.fam.key, self.var.key, name)]
+
+    def _set_tune_group(self, g):
+        """Edit the OER or the UOR values in the Tune panel."""
+        self.tune_group = g
+        if not hasattr(self, 'tune_group_label'):
+            return
+        self.tune_group_label.config(text=g)
+        for name, w in self._tune_widgets.items():
+            sv = self._pvar(g, name)
+            if isinstance(w, tk.Checkbutton):
+                w.config(variable=sv)
+            else:
+                w.config(textvariable=sv)
 
     def _auto_source(self, name):
         if name == 'cap_window':
@@ -3942,7 +4096,7 @@ class ShowWindow(tk.Toplevel):
         """The range a field stands for: its own value, or for an empty
         field the window the analysis uses instead."""
         sp = self.var.param_spec[name]
-        text = self.metrics.params[(self.fam.key, self.var.key, name)].get()
+        text = self._pvar(self.tune_group, name).get()
         try:
             val = mf.parse_param(sp, text)
         except ValueError:
@@ -3952,7 +4106,8 @@ class ShowWindow(tk.Toplevel):
         st = self.metrics._test_settings()
         if name == 'cap_window':
             sel, _ = self.metrics._read()
-            return list(sel['families']['capacitive']['variants']['mean']['params']['window'])
+            fams = mf.group_selection(sel, self.tune_group)['families']
+            return list(fams['capacitive']['variants']['mean']['params']['window'])
         if name == 'cath_window':
             return list(st['cathodic_window_V'])
         return list(st['anodic_window_V'])
@@ -3966,8 +4121,7 @@ class ShowWindow(tk.Toplevel):
         if hi - lo < step:
             return
         sp = self.var.param_spec[name]
-        self.metrics.params[(self.fam.key, self.var.key, name)].set(
-            mf.format_param(sp, [round(lo, 4), round(hi, 4)]))
+        self._pvar(self.tune_group, name).set(mf.format_param(sp, [round(lo, 4), round(hi, 4)]))
 
     def _tune_changed(self):
         if not getattr(self, 'auto_var', None) or not self.auto_var.get():
@@ -3982,10 +4136,15 @@ class ShowWindow(tk.Toplevel):
             self.redraw()
 
     def _tune_undo(self):
-        for name, text in self._tune_start.items():
-            self.metrics.params[(self.fam.key, self.var.key, name)].set(text)
+        for (g, name), text in self._tune_start.items():
+            self._pvar(g, name).set(text)
 
     def destroy(self):
+        if getattr(self, '_group_trace', None):
+            try:
+                self.metrics.group_var.trace_remove('write', self._group_trace)
+            except Exception:
+                pass
         for sv, tid in getattr(self, '_tune_traces', []):
             try:
                 sv.trace_remove('write', tid)
@@ -4021,6 +4180,7 @@ class ShowWindow(tk.Toplevel):
                 self._data.popitem(last=False)
         self._data[path] = out
         self._keys[path] = list(out[0])
+        self._ncyc.setdefault(path, len(out[0]))
         return out
 
     def _spread(self, path, n):
@@ -4031,30 +4191,44 @@ class ShowWindow(tk.Toplevel):
         return [keys[i] for i in sorted(set(pos))]
 
     def _read_state(self):
-        """The variant as set in the form now, or None (and a message)."""
+        """The variant as set in the form now (OER and UOR values), or None
+        (and a message)."""
         sel, err = self.metrics._test_selection(self.fam, self.var)
         if err:
             self._message(err, bad=True)
             return None
-        built = [f for f in mf.build_families(sel) if f.key == self.fam.key]
-        if not built:
-            self._message("This variant gives no columns with the form's values.", bad=True)
-            return None
-        fam = built[0]
-        var = next(v for v in fam.variants if v.key == self.var.key)
+        fam_g, var_g, families, cols_g = {}, {}, {}, {}
         curve = self.curve_var.get()
-        self.curve_box.config(values=list(fam.curves))   # the curves ticked in the form
-        if curve not in fam.curves:
-            curve = fam.curves[0]
+        for g in mf.GROUPS:
+            gsel = mf.group_selection(sel, g)
+            built = [f for f in mf.build_families(gsel) if f.key == self.fam.key]
+            if not built:
+                self._message("This variant gives no columns with the form's values.", bad=True)
+                return None
+            fam_g[g] = built[0]
+            var_g[g] = next(v for v in built[0].variants if v.key == self.var.key)
+        curves = list(fam_g['OER'].curves)
+        self.curve_box.config(values=curves)          # the curves ticked in the form
+        if curve not in curves:
+            curve = curves[0]
             self.curve_var.set(curve)
-        # the rating computes only this curve, with the quality checks for the warnings
-        sel1 = json.loads(json.dumps(sel))
-        sel1['families'][fam.key]['curves'] = [curve]
+        cols = []
+        for g in mf.GROUPS:
+            # the rating computes only this curve, with the quality checks for the warnings
+            gsel = mf.group_selection(sel, g)
+            gsel['families'][self.fam.key]['curves'] = [curve]
+            families[g] = mf.build_families(gsel)
+            cols_g[g] = fam_g[g].columns(var_g[g], curve)
+            cols += [c for c in cols_g[g] if c not in cols]
         settings = self.metrics._test_settings()
-        key = (curve, json.dumps(sel1, sort_keys=True, default=str),
+        key = (curve, json.dumps(sel, sort_keys=True, default=str),
                json.dumps(settings, sort_keys=True, default=str))
-        return dict(key=key, sel=sel, fam=fam, var=var, curve=curve, settings=settings,
-                    families=mf.build_families(sel1), cols=fam.columns(var, curve))
+        return dict(key=key, sel=sel, fam=fam_g, var=var_g, curve=curve, settings=settings,
+                    families=families, cols=cols, cols_g=cols_g)
+
+    def _group(self, path):
+        return mf.group_of(path, self._state['sel'] if self._state else
+                           self.metrics._read()[0])
 
     def _compute(self, path, c):
         """Values of the variant on one cycle, and whether it has a warning."""
@@ -4063,22 +4237,160 @@ class ShowWindow(tk.Toplevel):
         E, I, t = cycles[c]
         smoother = lambda y: self.app._maybe_smooth(y, for_what='derivatives')
         vals, warned = {}, False
+        g = self._group(path)
         try:
             ctx = cv_core.cycle_context(E, I, t, ocv, os.path.basename(path), c, st['settings'],
                                         st['sel'], smoother=smoother)
             if ctx is not None and ctx.curve(st['curve']) is not None:
-                row = mf.analyze_cycle(ctx, st['families'])
-                vals = {col: float(row.get(col, np.nan)) for col in st['cols']}
+                row = mf.analyze_cycle(ctx, st['families'][g])
+                vals = {col: float(row.get(col, np.nan)) for col in st['cols_g'][g]}
                 warned = any(s in vals or k == 'few_points' for k, s, d in ctx.flags)
         except Exception:
             vals = {}
         self._cache[(path, c)] = ({col: vals.get(col, np.nan) for col in st['cols']}, warned)
 
+    # ---------- which experiments are listed ----------
+    ALL_CYCLES = 'any number'
+
+    def _sel_now(self):
+        return self._state['sel'] if self._state else self.metrics._read()[0]
+
+    def _cycle_filter(self):
+        """The numbers of cycles ticked (a set), or None (any number)."""
+        return set(self._ncyc_pick) or None
+
+    def set_cycle_filter(self, numbers):
+        """Tick these numbers of cycles (empty = any number) and list again."""
+        self._ncyc_pick = {int(n) for n in numbers}
+        self._update_cycle_choices()
+        self._view_changed()
+
+    def _toggle_cycles(self, n):
+        pick = set(self._ncyc_pick)
+        pick.symmetric_difference_update({n})
+        self.set_cycle_filter(pick)
+
+    def _in_view(self, sel=None):
+        """The experiments listed: those of the group shown (the Metrics tab)
+        with the number of cycles chosen (files not read yet have no number:
+        they are listed only with 'any number')."""
+        sel = sel or self._sel_now()
+        n = self._cycle_filter()
+        return [p for p in self.files if mf.group_of(p, sel) == self.view_group
+                and (n is None or self._ncyc.get(p) in n)]
+
+    def _update_cycle_choices(self):
+        """The cycle numbers of the group's experiments, with how many have each."""
+        sel = self._sel_now()
+        mine = [p for p in self.files if mf.group_of(p, sel) == self.view_group]
+        counts = collections.Counter(self._ncyc[p] for p in mine if p in self._ncyc)
+        unknown = len(mine) - sum(counts.values())
+        self._ncyc_pick &= set(counts)          # numbers no experiment of the group has
+        m = self.ncyc_menu
+        m.delete(0, 'end')
+        m.add_command(label=f"{self.ALL_CYCLES} ({len(mine)}"
+                            + (f"; {unknown} not read yet)" if unknown else ")"),
+                      command=lambda: self.set_cycle_filter(()))
+        if counts:
+            m.add_separator()
+        self._ncyc_vars = {}
+        for k in sorted(counts):
+            bv = self._ncyc_vars[k] = tk.BooleanVar(value=k in self._ncyc_pick)
+            m.add_checkbutton(label=f"{k} cycles ({counts[k]})", variable=bv,
+                              command=lambda k=k: self._toggle_cycles(k))
+        if self._ncyc_pick:
+            ks = sorted(self._ncyc_pick)
+            n = sum(counts[k] for k in ks)
+            self.ncyc_btn.config(text=f"{', '.join(map(str, ks))} cycles ({n})")
+        else:
+            self.ncyc_btn.config(text=f"{self.ALL_CYCLES} ({len(mine)})")
+
+    def _set_view_group(self, g):
+        """List the experiments of group g, and show its tab in Metrics."""
+        if not self.winfo_exists() or g not in mf.GROUPS:
+            return
+        if self.metrics.group != g:
+            self.metrics._set_group(g)             # -> trace -> here again, same g
+        if g == self.view_group and self.view_var.get() == g:
+            return
+        self.view_group = g
+        self.view_var.set(g)
+        self._set_tune_group(g)
+        self._update_cycle_choices()
+        self._view_changed()
+
+    def _view_changed(self):
+        self._regroup(self._sel_now())
+        shown = self._in_view()
+        hidden = [p for p in self.tree.selection() if p not in shown
+                  and not p.startswith(self.GROUP_ROW)]
+        if hidden:
+            self.tree.selection_remove(*hidden)
+        self._last_sel = [p for p in getattr(self, '_last_sel', []) if p in shown]
+        if self.draw_path in shown:
+            self._plan()
+        else:
+            self._show_first()
+
+    def _show_first(self):
+        shown = self._in_view()
+        if shown:
+            first = self.tree.get_children(self.GROUP_ROW + self.view_group)[0]
+            self.tree.selection_set(first)         # -> _selection_changed -> redraw
+            self.tree.focus(first)
+            return
+        other = [g for g in mf.GROUPS if g != self.view_group
+                 and any(mf.group_of(p, self._sel_now()) == g for p in self.files)]
+        self._message(f"No {self.view_group} experiments " +
+                      ("with these numbers of cycles." if self._cycle_filter() is not None else
+                       "here" + (f" (only {other[0]}: choose {other[0]} above)." if other
+                                 else ".")), bad=True)
+        self._plan()
+
     # ---------- the cycle drawn on the left ----------
+    GROUP_ROW = 'group:'
+
+    def _regroup(self, sel):
+        """The experiments in view under their group's header (OER / UOR,
+        from the UOR names of the form), worst fit first; the header shows
+        how many there are and their median fit. The rest are detached."""
+        shown = set(self._in_view(sel))
+        for p in self.files:
+            if p not in shown:
+                self.tree.detach(p)                             # other group / cycles
+        for g in mf.GROUPS:
+            kids = [p for p in self.files if p in shown and mf.group_of(p, sel) == g]
+            head = self.GROUP_ROW + g
+            if g == self.view_group:
+                self.tree.move(head, '', 0)                     # (back) at the top level
+            else:
+                self.tree.detach(head)                          # the other tab's experiments
+
+            def rank(p):
+                f = self._scores[p]['fit'] if p in self._scores else np.nan
+                return (p not in self._scores, f if np.isfinite(f) else -1.0)
+            for i, p in enumerate(sorted(kids, key=rank)):
+                self.tree.move(p, self.GROUP_ROW + g, i)
+            fits = [self._scores[p]['fit'] for p in kids
+                    if p in self._scores and np.isfinite(self._scores[p]['fit'])]
+            self.tree.item(self.GROUP_ROW + g,
+                           text=f"{g} measurements ({len(kids)})",
+                           values=((f"{np.median(fits):.0f}" if fits else ''), 'median', '', ''))
+
+    def _selected(self):
+        """The selected experiments (not the group headers)."""
+        return [i for i in self.tree.selection() if not i.startswith(self.GROUP_ROW)]
+
     def _selection_changed(self):
-        sel = list(self.tree.selection())
+        heads = [i for i in self.tree.selection() if i.startswith(self.GROUP_ROW)]
+        if heads:                     # a header is not an experiment: keep the experiments
+            self.tree.selection_set(*[p for p in getattr(self, '_last_sel', [])
+                                      if self.tree.exists(p)] or ())
+            return
+        sel = self._selected()
         if not sel:
             return
+        self._last_sel = sel
         focus = self.tree.focus()
         path = focus if focus in sel else sel[0]
         if path != self.draw_path:
@@ -4088,7 +4400,10 @@ class ShowWindow(tk.Toplevel):
 
     def _show_file(self, path, cycle=None):
         self.draw_path = path
-        self.file_label.config(text=os.path.basename(path))
+        g = self._group(path)
+        self.file_label.config(text=f"[{g}] {os.path.basename(path)}")
+        self.tree.see(path)
+        self._set_tune_group(g)
         try:
             self._cycles_of(path)
         except Exception as e:
@@ -4116,11 +4431,14 @@ class ShowWindow(tk.Toplevel):
             self._scores.clear()
             for p in self.files:
                 self.tree.item(p, values=('…', '', '', ''), tags=())
+            self._update_cycle_choices()       # the UOR names may have changed
+            self._regroup(st['sel'])
             self.tcol_box.config(values=st['cols'])
             if self.tcol_var.get() not in st['cols']:
                 self.tcol_var.set(st['cols'][0])
-        fam, var, curve = st['fam'], st['var'], st['curve']
         path = self.draw_path
+        g = self._group(path)
+        fam, var, curve = st['fam'][g], st['var'][g], st['curve']
         cycles, ocv = self._cycles_of(path)
         c = int(self.cyc_var.get())
         E, I, t = cycles[c]
@@ -4133,7 +4451,8 @@ class ShowWindow(tk.Toplevel):
             self._message(f"Cycle {c} has no potential sweep (too few points).", bad=True)
         else:
             try:
-                explain, lines, values = metric_show.draw(self.fig, ctx, fam, var, curve)
+                explain, lines, values = metric_show.draw(self.fig, ctx, fam, var, curve,
+                                                          title_prefix=f"[{g} settings]  ")
                 self.canvas.draw()
                 self._explain(explain, lines, values)
             except Exception as e:
@@ -4171,8 +4490,17 @@ class ShowWindow(tk.Toplevel):
         self.after(1, self._work, self._gen)
 
     def _tasks(self):
-        selected = [p for p in self.tree.selection()]
-        for group, n in ((selected, self.RATE_CYCLES), (self.files, self.RATE_CYCLES),
+        selected = self._selected()
+        shown = self._in_view()
+        sel = self._sel_now()
+        # files of the group not read yet: read for their number of cycles
+        unread = [p for p in self.files if p not in self._ncyc
+                  and mf.group_of(p, sel) == self.view_group]
+        for p in unread:
+            if self._cycle_filter() is None:
+                break                    # listed anyway: read with the rating below
+            yield ('read', p, None)
+        for group, n in ((selected, self.RATE_CYCLES), (shown, self.RATE_CYCLES),
                          (selected, self.TREND_MAX)):
             for p in group:
                 if p not in self._keys:
@@ -4188,6 +4516,7 @@ class ShowWindow(tk.Toplevel):
             return                               # replaced by a newer plan
         t0 = time.perf_counter()
         busy = False
+        n_known = len(self._ncyc)
         for kind, p, c in self._tasks():
             busy = True
             if kind == 'read':
@@ -4196,6 +4525,7 @@ class ShowWindow(tk.Toplevel):
                     self._cycles_of(p)
                 except Exception:
                     self._keys[p] = []
+                    self._ncyc.setdefault(p, 0)
                     self.tree.item(p, values=('error', '', '', ''), tags=('bad',))
             else:
                 self._compute(p, c)
@@ -4203,14 +4533,18 @@ class ShowWindow(tk.Toplevel):
                 break
         else:
             busy = False
+        if len(self._ncyc) != n_known:           # new cycle numbers known
+            self._update_cycle_choices()
+            self._regroup(self._sel_now())
         self._update_scores()
         self._trend_draw()
+        shown = self._in_view()
         if busy:
-            n_done = sum(1 for p in self.files if p in self._scores)
-            self.status.config(text=f"computing… rated {n_done}/{len(self.files)} experiments")
+            n_done = sum(1 for p in shown if p in self._scores)
+            self.status.config(text=f"computing… rated {n_done}/{len(shown)} experiments")
             self.after(1, self._work, gen)
         else:
-            self.status.config(text=f"done: {len(self.files)} experiments rated")
+            self.status.config(text=f"done: {len(shown)} experiments rated")
 
     def _update_scores(self):
         changed = False
@@ -4220,7 +4554,8 @@ class ShowWindow(tk.Toplevel):
             cyc = self._spread(p, self.RATE_CYCLES)
             if not cyc or any((p, c) not in self._cache for c in cyc):
                 continue
-            vals = {col: [self._cache[(p, c)][0][col] for c in cyc] for col in self._state['cols']}
+            vals = {col: [self._cache[(p, c)][0][col] for c in cyc]
+                    for col in self._state['cols_g'][self._group(p)]}
             s = metric_show.fit_score(vals, [self._cache[(p, c)][1] for c in cyc])
             self._scores[p] = s
             fmt = lambda x, pct=True: '-' if not np.isfinite(x) else (f"{100 * x:.0f}%" if pct
@@ -4229,24 +4564,22 @@ class ShowWindow(tk.Toplevel):
                                       fmt(s['filled']), fmt(s['warn']), fmt(s['noise'], False)),
                            tags=('bad',) if s['fit'] < 50 else (('ok',) if s['fit'] >= 85 else ()))
             changed = True
-        if changed:   # worst first; experiments not rated yet at the end
-            def rank(p):
-                f = self._scores[p]['fit'] if p in self._scores else np.nan
-                return (p not in self._scores, f if np.isfinite(f) else -1.0)
-            order = sorted(self.files, key=rank)
-            for i, p in enumerate(order):
-                self.tree.move(p, '', i)
+        if changed:   # worst first within each group; not rated yet at the end
+            self._regroup(self._state['sel'])
 
     def _trend_draw(self):
         if self._state is None:
             return
-        selected = [p for p in self.tree.selection() if p in self._keys]
+        selected = [p for p in self._selected() if p in self._keys]
         series = []
         several = len(selected) > 1
-        cols = [self.tcol_var.get()] if several else self._state['cols']
         for p in selected:
             done = [c for c in self._spread(p, self.TREND_MAX) if (p, c) in self._cache]
+            mine = self._state['cols_g'][self._group(p)]
+            cols = ([self.tcol_var.get()] if several else mine)
             for col in cols:
+                if col not in mine:
+                    continue          # the other group's column (other settings)
                 series.append(dict(
                     label=(os.path.splitext(os.path.basename(p))[0][:34] if several else col),
                     col=col, x=done, y=[self._cache[(p, c)][0][col] for c in done],
@@ -7081,7 +7414,10 @@ class CVApp:
         # plausibility warnings: (file, cycle, check, column, detail)
         self._quality = []
         check_quality = mf.quality_enabled(self.metric_selection)
-        families = mf.build_families(self.metric_selection)
+        # OER and UOR files: each with its own group's values (same columns
+        # switched on; the table holds both groups' columns)
+        families_by_group = {g: mf.build_families(mf.group_selection(self.metric_selection, g))
+                             for g in mf.GROUPS}
         # Recorded now, not at export: the export must describe this run even
         # if pH or a window is changed in between.
         self._last_run_record = {
@@ -7115,7 +7451,8 @@ class CVApp:
             ctx = self._cycle_context(p, cyc, pH, windows)
             if ctx is None:
                 continue
-            row = mf.analyze_cycle(ctx, families)
+            row = mf.analyze_cycle(
+                ctx, families_by_group[mf.group_of(os.path.basename(p), self.metric_selection)])
             self._metric_errors.extend(ctx.errors)
             self._corr_valid_count += ctx.curve('corr') is not None
             if check_quality:

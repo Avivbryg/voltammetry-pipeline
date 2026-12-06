@@ -76,8 +76,8 @@ EXPLAIN = {
     ('activity', 'tafel'):
         "Right: E against log10(I) on the chosen sweep (positive currents only). A straight "
         "line is fitted in the Tafel window; its slope is the Tafel slope (mV per decade) and "
-        "R^2 tells how straight that stretch is. The window is the UOR one when the file name "
-        "contains one of the UOR names, else the OER one.",
+        "R^2 tells how straight that stretch is. The window is set separately for OER and UOR "
+        "measurements (the OER and UOR tabs of the Metrics panel).",
     ('activity', 'top'):
         "The current at the highest potential reached on the rising branch: the mean of the "
         "points within two potential steps of the top. Gives a value even when the scan stops "
@@ -377,10 +377,10 @@ def _activity(fig, ctx, v, curve, values):
         lines.append(f"Points in a row: {mf._min_run(ctx, v)}.")
     elif v.key == 'tafel':
         br = v.params.get('branch') or 'backward'
-        win, reaction = mf.tafel_window_for(ctx.file, v.params)
+        win = tuple(v.params['window'])
         Eb, Ib = mf.branch_window(c.E, c.I, float(np.nanmin(c.E)), float(np.nanmax(c.E)), br)
         ax0.plot(Eb, Ib, color=LINE, lw=1.3, label=f'{br} sweep')
-        ax0.axvspan(win[0], win[1], color=WIN, zorder=0, label=f'{reaction} Tafel window')
+        ax0.axvspan(win[0], win[1], color=WIN, zorder=0, label='Tafel window')
         pos = Ib > 0
         x, y = np.log10(Ib[pos]), Eb[pos]
         ax1.plot(x, y, '.', color=GREY, ms=3)
@@ -402,9 +402,7 @@ def _activity(fig, ctx, v, curve, values):
         ax1.set_xlabel('log10(I / mA)')
         ax1.set_ylabel('E (V vs RHE)')
         ax1.set_title(f'Tafel plot, {br} sweep', fontsize=9)
-        lines.append(f"{reaction} window {win[0]:g}-{win[1]:g} V "
-                     f"({'name contains a UOR name' if reaction == 'UOR' else 'no UOR name in the file name'}); "
-                     f"{int(m.sum())} points in it.")
+        lines.append(f"Tafel window {win[0]:g}-{win[1]:g} V; {int(m.sum())} points in it.")
     elif v.key == 'top':
         Ef, If = _branch(c, 'fwd')
         ax0.plot(Ef, If, color=LINE, lw=1.3, label='rising branch')
@@ -546,7 +544,7 @@ def draw_trend(fig, series, current=None, title=''):
     return drawn
 
 
-def draw(fig, ctx, fam, v, curve):
+def draw(fig, ctx, fam, v, curve, title_prefix=''):
     """Draw variant `v` of family `fam` (as built by mf.build_families, with
     the settings to show) on cycle `ctx`, curve 'raw' or 'corr'. Returns
     (explanation, [lines about this cycle], {column: value})."""
@@ -560,7 +558,7 @@ def draw(fig, ctx, fam, v, curve):
         return EXPLAIN.get((fam.key, v.key), ''), [], {}
     values = fam.compute(ctx, v, curve)
     lines = _DRAW[fam.key](fig, ctx, v, curve, values)
-    fig.suptitle(f"{fam.label} - {v.label}  |  {ctx.file}, cycle {ctx.cycle}, {curve}",
+    fig.suptitle(f"{title_prefix}{fam.label} - {v.label}  |  {ctx.file}, cycle {ctx.cycle}, {curve}",
                  fontsize=10)
     fig.tight_layout()
     for k, s, d in ctx.flags:
