@@ -282,21 +282,14 @@ def onset_percentiles(E, I, e_low, e_high, percentiles=(5, 10, 15, 25), forward_
     return res
 
 
-def onset_k_sigma(E, I, e_low, e_high, ks=(2, 3, 4, 5, 8, 12, 15, 20),
-                  forward_only=True, min_run=4, smooth=None):
-    """
-    Onset by the integral of positive curvature: integrate max(d2I/dE2, 0)
-    along E, take mean/std of the first 20 % of the integral as baseline, and
-    report the first E where the integral stays above mean + k*std for
-    `min_run` points. `smooth(y)` (optional) smooths I before differentiating.
-    Returns {'onset_E_k2': ..., ...}.
-    """
+def k_sigma_trace(E, I, e_low, e_high, forward_only=True, smooth=None):
+    """What onset_k_sigma works on: (E sorted, cumulative integral of the
+    positive d2I/dE2, n baseline points, baseline mean, baseline std), or
+    None when the window has fewer than 10 points. Also used to draw it."""
     E = np.asarray(E, dtype=float)
     I = np.asarray(I, dtype=float)
-
-    out = {f'onset_E_k{_ekey(k)}': np.nan for k in ks}
     if len(E) < 10:
-        return out
+        return None
 
     if forward_only:
         idx_sw = int(np.argmax(E))
@@ -305,7 +298,7 @@ def onset_k_sigma(E, I, e_low, e_high, ks=(2, 3, 4, 5, 8, 12, 15, 20),
 
     m = (E >= e_low) & (E <= e_high) & np.isfinite(E) & np.isfinite(I)
     if np.sum(m) < 10:
-        return out
+        return None
 
     Ew = E[m]
     Iw = I[m]
@@ -314,8 +307,6 @@ def onset_k_sigma(E, I, e_low, e_high, ks=(2, 3, 4, 5, 8, 12, 15, 20),
     o = np.argsort(Ew)
     Ew = Ew[o]
     Iw = Iw[o]
-
-    min_run = max(1, int(min_run))
 
     Is = smooth(Iw) if smooth is not None else Iw
 
@@ -332,9 +323,27 @@ def onset_k_sigma(E, I, e_low, e_high, ks=(2, 3, 4, 5, 8, 12, 15, 20),
     base = integ[:n0]
     mu = float(np.nanmean(base))
     sd = float(np.nanstd(base))
+    return Ew, integ, n0, mu, sd
+
+
+def onset_k_sigma(E, I, e_low, e_high, ks=(2, 3, 4, 5, 8, 12, 15, 20),
+                  forward_only=True, min_run=4, smooth=None):
+    """
+    Onset by the integral of positive curvature: integrate max(d2I/dE2, 0)
+    along E, take mean/std of the first 20 % of the integral as baseline, and
+    report the first E where the integral stays above mean + k*std for
+    `min_run` points. `smooth(y)` (optional) smooths I before differentiating.
+    Returns {'onset_E_k2': ..., ...}.
+    """
+    out = {f'onset_E_k{_ekey(k)}': np.nan for k in ks}
+    tr = k_sigma_trace(E, I, e_low, e_high, forward_only, smooth)
+    if tr is None:
+        return out
+    Ew, integ, n0, mu, sd = tr
     if (not np.isfinite(mu)) or (not np.isfinite(sd)) or sd <= 1e-12:
         return out
 
+    min_run = max(1, int(min_run))
     for k in ks:
         thr = mu + float(k) * sd
         above = integ >= thr
