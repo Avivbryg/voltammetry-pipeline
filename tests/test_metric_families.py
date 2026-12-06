@@ -643,6 +643,55 @@ def test_columns_are_the_union_of_both_groups():
         mf.all_columns(mf.build_families(mf.selection_for(sel, 'a_ACT_b.mpt')))
 
 
+def test_steepest_line_single_point_and_neighbourhood():
+    E = np.linspace(1.0, 1.5, 101)
+    I = np.where(E < 1.3, 0.0, (E - 1.3) * 2.0)          # kink at 1.3 V, slope 2 mA/V
+    rng = np.random.default_rng(1)
+    noisy = I + rng.normal(0, 0.004, E.size)
+    noisy[70] += 0.05                                       # one spike: a steep single point
+    s1, e1, _, _ = mf.steepest_line(E, noisy, 1)
+    d1 = mf.safe_gradient(noisy, E)
+    assert s1 == float(np.nanmax(d1)) and s1 > 5           # the spike wins with one point
+    s9, em, ym, (a, b) = mf.steepest_line(E, noisy, 9)
+    assert abs(s9 - 2.0) < 1.0 and a >= 1.29 and b - a == pytest_approx(8 * 0.005)
+    assert np.isnan(mf.steepest_line(E[:4], I[:4], 1)[0])
+    # 1 point = the former result exactly
+    base = mf.fit_baseline(E, I, 1.0, 1.1)
+    assert mf.onset_tangent(E, I, 1.2, 1.5, base) == mf.onset_tangent(E, I, 1.2, 1.5, base,
+                                                                      fit_points=1)
+    assert abs(mf.onset_tangent(E, noisy, 1.2, 1.5, base, fit_points=9) - 1.3) < 0.02
+
+
+def pytest_approx(x, tol=1e-9):
+    class _A:
+        def __eq__(self, y):
+            return abs(y - x) < tol
+    return _A()
+
+
+def test_tafel_overpotential():
+    I = np.logspace(-3, 0, 60)                       # mA
+    E_up = 1.30 + 0.060 * np.log10(I)                # 60 mV/dec
+    E = np.concatenate([E_up, E_up[::-1]])
+    Ic = np.concatenate([I, I[::-1]])
+    a, b = mf.tafel_line(E, Ic, 1.1, 1.3, branch='forward')
+    assert abs(a - 1.30) < 1e-9 and abs(b - 0.060) < 1e-9
+    eta, li0 = mf.tafel_overpotential(a, b, 1.23, [0.05, 1.0])
+    assert abs(eta[1.0] - 70.0) < 1e-6
+    assert abs(eta[0.05] - (70.0 + 60.0 * np.log10(0.05))) < 1e-6
+    assert abs(li0 - (1.23 - 1.30) / 0.060) < 1e-9
+    sel = mf.normalize_selection(_act_sel())
+    t = sel['families']['activity']['variants']['tafel']
+    assert t['params']['overpotential'] is False          # off: no new columns
+    t['params']['overpotential'] = True
+    assert sel['uor']['families']['activity']['variants']['tafel']['params']['E_eq'] == 0.37
+    assert t['params']['E_eq'] == 1.23
+    fam = [f for f in mf.build_families(mf.group_selection(sel, 'OER')) if f.key == 'activity'][0]
+    v = [x for x in fam.variants if x.key == 'tafel'][0]
+    cols = fam.columns(v, 'raw')
+    assert 'act_tafel_bwd_eta_0p05mA_mV_raw' in cols and 'act_tafel_bwd_log_i0_raw' in cols
+
+
 def test_words_param():
     spec = mf.ParamSpec('names', 'words')
     assert mf.parse_param(spec, 'UOS, UOR ;urea') == ['UOS', 'UOR', 'urea']

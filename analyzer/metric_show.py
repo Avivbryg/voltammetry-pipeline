@@ -51,8 +51,9 @@ EXPLAIN = {
         "n*sigma.",
     ('onset', 'tangent'):
         "The baseline line (fitted in the baseline window) and the tangent at the steepest "
-        "point of the rising branch in the onset window. The onset is where the two lines "
-        "cross.",
+        "point of the rising branch in the onset window; with more than 1 point for the slope, "
+        "the steepest straight line fitted through that many neighbouring points (circled). "
+        "The onset is where the two lines cross.",
     ('onset', 'dmax'):
         "The potential of the steepest rise (largest dI/dE) and of the sharpest bend (largest "
         "d2I/dE2) on the rising branch inside the window. Curves on the right axis, scaled to "
@@ -76,8 +77,10 @@ EXPLAIN = {
     ('activity', 'tafel'):
         "Right: E against log10(I) on the chosen sweep (positive currents only). A straight "
         "line is fitted in the Tafel window; its slope is the Tafel slope (mV per decade) and "
-        "R^2 tells how straight that stretch is. The window is set separately for OER and UOR "
-        "measurements (the OER and UOR tabs of the Metrics panel).",
+        "R^2 tells how straight that stretch is. With the overpotential columns on, the "
+        "overpotential eta = E - E_eq at the set currents and the exchange current are read off "
+        "that line. The window and E_eq are set separately for OER and UOR measurements (the "
+        "OER and UOR tabs of the Metrics panel).",
     ('activity', 'top'):
         "The current at the highest potential reached on the rising branch: the mean of the "
         "points within two potential steps of the top. Gives a value even when the scan stops "
@@ -231,17 +234,23 @@ def _onset(fig, ctx, v, curve, values):
                            _why_blank(Iw - (a * Ew + b), k * sd) if Ew.size else '')
         if key == 'tangent' and np.isfinite(a) and Ew.size >= 5:
             Is = ctx.smooth_derivatives(Iw) if ctx.smooth_derivatives else Iw
-            d1 = mf.safe_gradient(Is, Ew)
-            if np.any(np.isfinite(d1)):
-                kk = int(np.nanargmax(d1))
-                s, Es, Ys = float(d1[kk]), float(Ew[kk]), float(Is[kk])
+            npts = int(v.params.get('fit_points') or 1)
+            s, Es, Ys, (e0, e1) = mf.steepest_line(Ew, Is, npts)
+            if np.isfinite(s):
                 e = values.get(f'onset_tangent_{curve}', np.nan)
                 x0 = e if np.isfinite(e) else lo
-                xs = np.array([min(x0, Es) - 0.01, min(hi, Es + 0.03)])
+                xs = np.array([min(x0, Es) - 0.01, min(hi, max(Es + 0.03, e1 + 0.01))])
                 ax1.plot(xs, Ys + s * (xs - Es), color='#8e44ad', lw=1.2,
-                         label='tangent at steepest point')
+                         label=('tangent at steepest point' if npts == 1 else
+                                f'steepest line through {npts} points'))
+                if npts > 1:
+                    m = (Ew >= e0) & (Ew <= e1)
+                    ax1.plot(Ew[m], Is[m], 'o', color='#8e44ad', ms=4, mfc='none')
+                    lines.append(f"Steepest stretch {e0:.3f}-{e1:.3f} V ({npts} points), "
+                                 f"slope {s:.4g} mA/V.")
+                else:
+                    lines.append(f"Steepest point {Es:.3f} V, slope {s:.4g} mA/V.")
                 ax1.plot([Es], [Ys], 's', color='#8e44ad')
-                lines.append(f"Steepest point {Es:.3f} V, slope {s:.4g} mA/V.")
                 if np.isfinite(e):
                     ax1.plot([e], [a * e + b], 'o', color=MARK, label=f'onset {e:.3f} V')
                     _mark_v(ax0, e, MARK)
@@ -399,6 +408,31 @@ def _activity(fig, ctx, v, curve, values):
                          f"on this sweep ({int(in_win.sum())} in all); at least 5 are needed. "
                          f"Try the other sweep or another window.")
         ax1.axhspan(win[0], win[1], color=WIN, zorder=0)
+        if v.params.get('overpotential'):
+            e_eq = float(v.params.get('E_eq', 1.23))
+            aa, bb = mf.tafel_line(c.E, c.I, *win, branch=br)
+            xs_eta = [float(x) for x in v.params.get('eta_currents_mA') or [] if float(x) > 0]
+            if np.isfinite(aa) and np.isfinite(bb):
+                lx = [np.log10(x) for x in xs_eta]
+                span = [min([x[m].min()] + lx), max([x[m].max()] + lx)] if m.any() else lx
+                if span:
+                    xx = np.array(span)
+                    ax1.plot(xx, aa + bb * xx, color=MARK, lw=0.9, ls='--')
+                for j, xi in enumerate(xs_eta):
+                    col = COLORS[(j + 1) % len(COLORS)]
+                    eta = values.get(f'act_tafel_{mf._br(v)}_eta_{mf._ekey(xi)}mA_mV_{curve}',
+                                     np.nan)
+                    if np.isfinite(eta):
+                        ax1.plot([np.log10(xi)], [e_eq + eta / 1000.0], 'o', color=col,
+                                 label=f'eta at {xi:g} mA: {eta:.0f} mV')
+                li0 = values.get(f'act_tafel_{mf._br(v)}_log_i0_{curve}', np.nan)
+                lines.append(f"E_eq {e_eq:g} V: overpotential eta = E - E_eq (right axis), "
+                             f"read off the line; exchange current log10(i0 / mA) = "
+                             f"{_fmt(li0)} (where the line reaches E_eq, far below the data: "
+                             f"an extrapolation).")
+            sec = ax1.secondary_yaxis('right', functions=(lambda E, q=e_eq: (E - q) * 1000.0,
+                                                          lambda h, q=e_eq: q + h / 1000.0))
+            sec.set_ylabel('eta (mV)')
         ax1.set_xlabel('log10(I / mA)')
         ax1.set_ylabel('E (V vs RHE)')
         ax1.set_title(f'Tafel plot, {br} sweep', fontsize=9)
@@ -474,7 +508,8 @@ def _right_axis(col):
     """Columns drawn on the right axis of the trend plot: a different
     quantity from the variant's main one (a ratio, R^2, a potential next to
     a current)."""
-    return col.startswith('QcQa_') or '_R2_' in col or col.startswith('act_E_top_')
+    return (col.startswith('QcQa_') or '_R2_' in col or col.startswith('act_E_top_')
+            or '_log_i0_' in col or ('_eta_' in col and col.startswith('act_tafel_')))
 
 
 def _unit(col):
@@ -486,6 +521,8 @@ def _unit(col):
         return ''
     if '_mVdec_' in col:
         return 'mV/decade'
+    if col.startswith('act_tafel_') and '_eta_' in col:
+        return 'mV (eta)'
     if col.startswith('act_I_'):
         return 'mA'
     return ''

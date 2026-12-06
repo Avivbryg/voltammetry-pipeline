@@ -53,6 +53,8 @@ RULES = [
     (r'^act_E_at_', 'OER / UOR activity', 'Potential at a set current', 'V'),
     (r'^act_tafel_\w+_mVdec_', 'OER / UOR activity', 'Tafel slope', 'mV/dec'),
     (r'^act_tafel_\w+_R2_', 'OER / UOR activity', 'Tafel R^2', ''),
+    (r'^act_tafel_\w+?_eta_', 'OER / UOR activity', 'Tafel overpotential', 'mV'),
+    (r'^act_tafel_\w+?_log_i0_', 'OER / UOR activity', 'Exchange current log10(i0 / mA)', ''),
     (r'^act_I_top_', 'OER / UOR activity', 'Top of the scan', 'mA'),
     (r'^act_E_top_', 'OER / UOR activity', 'Top of the scan', 'V'),
 ]
