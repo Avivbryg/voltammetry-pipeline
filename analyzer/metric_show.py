@@ -24,6 +24,9 @@ LINE = '#1f5fa8'      # the branch the variant works on
 WIN = '#dfe9f6'       # the window it looks in
 BASE = '#2e8b57'      # baselines and fits
 MARK = '#c0392b'      # the result
+# distinct colours for experiments / columns in the trend plot
+TREND_COLORS = ['#1f77b4', '#d62728', '#2ca02c', '#9467bd', '#ff7f0e', '#17becf', '#8c564b', '#e377c2',
+                '#7f7f7f', '#bcbd22']
 COLORS = ['#c0392b', '#d35400', '#8e44ad', '#16a085', '#2c3e50', '#7f8c8d', '#b7950b', '#1abc9c']
 
 # How each variant works, in a few lines (shown above the values).
@@ -428,6 +431,119 @@ def _activity(fig, ctx, v, curve, values):
 
 
 _DRAW = {'onset': _onset, 'integration': _integration, 'activity': _activity}
+
+
+# ---------------------------------------------------------------- fit of a variant to an experiment
+
+NOISE_FULL = 0.4   # median cycle-to-cycle step / (p90 - p10) of independent random values
+
+
+def fit_score(values, flagged):
+    """How well a variant works on one experiment, from its values on a
+    spread of cycles. values: {column: [value per cycle, in cycle order]};
+    flagged: [True per cycle with a quality warning on these columns].
+
+    filled: share of the values that are not blank.
+    warn:   share of the cycles with a warning.
+    noise:  how jumpy the values are from cycle to cycle, against their
+            overall spread: median |step| / (p90 - p10), divided by what
+            pure random values give (about 0.4), capped at 1. A smooth
+            trend gives ~0.1 or less; 1 means it looks like noise. NaN with
+            fewer than 5 values in every column.
+    fit = 100 * filled * (1 - warn/2) * (1 - noise/2): 100 = always filled,
+    no warnings, smooth; a value that is always blank scores 0."""
+    arr = [np.asarray(v, dtype=float) for v in values.values()]
+    n = sum(a.size for a in arr)
+    if not n:
+        return dict(fit=np.nan, filled=np.nan, warn=np.nan, noise=np.nan, n=0)
+    filled = sum(int(np.isfinite(a).sum()) for a in arr) / n
+    warn = float(np.mean(flagged)) if len(flagged) else 0.0
+    noises = []
+    for a in arr:
+        y = a[np.isfinite(a)]
+        if y.size >= 5:
+            spread = float(np.percentile(y, 90) - np.percentile(y, 10))
+            step = float(np.median(np.abs(np.diff(y))))
+            noises.append(min(1.0, step / spread / NOISE_FULL) if spread > 0 else 0.0)
+    noise = float(np.mean(noises)) if noises else np.nan
+    fit = 100.0 * filled * (1 - warn / 2) * (1 - (noise if np.isfinite(noise) else 0.0) / 2)
+    return dict(fit=fit, filled=filled, warn=warn, noise=noise, n=max(len(a) for a in arr))
+
+
+# ---------------------------------------------------------------- values vs cycle
+
+def _right_axis(col):
+    """Columns drawn on the right axis of the trend plot: a different
+    quantity from the variant's main one (a ratio, R^2, a potential next to
+    a current)."""
+    return col.startswith('QcQa_') or '_R2_' in col or col.startswith('act_E_top_')
+
+
+def _unit(col):
+    if col.startswith(('onset_', 'act_E_')):
+        return 'V vs RHE'
+    if col.startswith(('Qa_', 'Qc_')):
+        return 'mA*s'
+    if col.startswith('QcQa_') or '_R2_' in col:
+        return ''
+    if '_mVdec_' in col:
+        return 'mV/decade'
+    if col.startswith('act_I_'):
+        return 'mA'
+    return ''
+
+
+def draw_trend(fig, series, current=None, title=''):
+    """Values against cycle number. series: list of dicts with 'label',
+    'col' (the column, for its unit and axis), 'x' (cycles) and 'y'
+    (values), and optionally 'current': True for the experiment drawn on the
+    left. current: that experiment's cycle, marked with a dotted line and a
+    ring on its series. A ratio, R^2 or a potential next to a current goes on
+    a right axis. Returns [(line, series)] for click handling."""
+    fig.clear()
+    ax = fig.add_subplot(1, 1, 1)
+    axr = None
+    left_units, right_units = set(), set()
+    drawn = []
+    for j, s in enumerate(series):
+        x = np.asarray(s['x'], dtype=float)
+        y = np.asarray(s['y'], dtype=float)
+        col_c = TREND_COLORS[j % len(TREND_COLORS)]
+        if _right_axis(s['col']):
+            axr = axr or ax.twinx()
+            target = axr
+            right_units.add(_unit(s['col']))
+        else:
+            target = ax
+            left_units.add(_unit(s['col']))
+        n_ok = int(np.isfinite(y).sum())
+        label = (s['label'] + ('' if n_ok == y.size else f'  ({y.size - n_ok} blank)')
+                 + (' (right)' if target is axr else ''))
+        line, = target.plot(x, y, '.-', color=col_c, ms=4, lw=0.8, label=label,
+                            alpha=1.0 if s.get('current', True) else 0.8)
+        drawn.append((line, s))
+        if current is not None and s.get('current', True) and current in list(s['x']):
+            yc = y[list(s['x']).index(current)]
+            if np.isfinite(yc):
+                target.plot([current], [yc], 'o', ms=9, mfc='none', mec='#222222', mew=1.4)
+    if current is not None:
+        ax.axvline(current, color='#333333', lw=1.0, ls=':')
+    ax.set_xlabel('cycle')
+    ax.set_ylabel(', '.join(u for u in left_units if u) or 'value')
+    if axr is not None:
+        axr.set_ylabel(', '.join(u for u in right_units if u) or 'ratio')
+    ax.set_title((title or 'Values against cycle') + '\n(click a point to show that cycle)',
+                 fontsize=9)
+    handles, labels = ax.get_legend_handles_labels()
+    if axr is not None:
+        h2, l2 = axr.get_legend_handles_labels()
+        handles, labels = handles + h2, labels + l2
+    if handles:
+        fig.legend(handles, labels, fontsize=7, loc='lower center', ncol=1, frameon=False)
+    n = max(1, len(labels))
+    fig.subplots_adjust(left=0.17, right=0.85 if axr is not None else 0.95, top=0.88,
+                        bottom=min(0.55, 0.12 + 0.035 * n))
+    return drawn
 
 
 def draw(fig, ctx, fam, v, curve):
