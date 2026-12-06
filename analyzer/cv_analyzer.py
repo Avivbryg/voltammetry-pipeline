@@ -3164,6 +3164,7 @@ class MetricsDialog(tk.Toplevel):
         srow = tk.Frame(self)
         srow.pack(fill='x', padx=10, pady=(0, 6))
         tk.Button(srow, text="Test sample…", command=self._open_sample_dialog).pack(side='left')
+        tk.Button(srow, text="Test all checked", command=self._test_all).pack(side='left', padx=(4, 0))
         self.sample_label = tk.Label(srow, text="", fg=self.GREY, anchor='w')
         self.sample_label.pack(side='left', padx=(6, 0), fill='x', expand=True)
         self._update_sample_label()
@@ -3505,6 +3506,30 @@ class MetricsDialog(tk.Toplevel):
         if err:
             messagebox.showerror("Test", err, parent=self)
             return
+        self._run_test(sel, f"{fam.label} > {var.label}", var.label)
+
+    def _test_all(self):
+        """Every parameter ticked in the form, in one run: how often each
+        column comes out filled, so the weak ones stand out."""
+        sel, errors = self._read()
+        if errors:
+            messagebox.showerror("Test", next(iter(errors.values())), parent=self)
+            return
+        sel = mf.normalize_selection(sel)
+        cols = [c for c in mf.selection_columns(sel) if c not in mf.ID_COLUMNS]
+        if not cols:
+            messagebox.showinfo("Test", "No parameter is ticked.", parent=self)
+            return
+        # the plausibility checks always run, for the warnings; their columns
+        # are listed only if they are ticked
+        q = sel['families'].get('quality')
+        if q is not None:
+            q['on'] = True
+            q['variants']['checks']['on'] = True
+        self._run_test(sel, "All checked parameters", f"{len(cols)} columns", cols=cols,
+                       weakest_first=True)
+
+    def _run_test(self, sel, title, what, cols=None, weakest_first=False):
         sample = getattr(self.app, '_test_sample', None)
         files = list(sample['files']) if sample else self._test_files()
         if not files:
@@ -3514,11 +3539,12 @@ class MetricsDialog(tk.Toplevel):
                                 parent=self)
             return
         families = mf.build_families(sel)
-        cols = [c for c in mf.all_columns(families) if c not in mf.ID_COLUMNS]
+        if cols is None:
+            cols = [c for c in mf.all_columns(families) if c not in mf.ID_COLUMNS]
         settings = self._test_settings()
         smoother = lambda y: self.app._maybe_smooth(y, for_what='derivatives')
         self.config(cursor='watch')
-        self.status.config(text=f"Testing {var.label} on {len(files)} file(s)…", fg=self.GREY)
+        self.status.config(text=f"Testing {what} on {len(files)} file(s)…", fg=self.GREY)
         self.update()
         t0 = time.perf_counter()
         rows, flags, read_errors = [], [], []
@@ -3551,14 +3577,15 @@ class MetricsDialog(tk.Toplevel):
             self._changed()
         if sample:
             read_errors += [f"{os.path.basename(k)}: {v}" for k, v in sample['errors'].items()]
-        self._show_test(fam, var, cols, rows, flags, read_errors, len(files),
-                        time.perf_counter() - t0, sample['description'] if sample else None)
+        self._show_test(title, cols, rows, flags, read_errors, len(files),
+                        time.perf_counter() - t0, sample['description'] if sample else None,
+                        weakest_first)
 
-    def _show_test(self, fam, var, cols, rows, flags, read_errors, n_files, secs,
-                   sample_desc=None):
+    def _show_test(self, title, cols, rows, flags, read_errors, n_files, secs,
+                   sample_desc=None, weakest_first=False):
         w = tk.Toplevel(self)
-        w.title(f"Test: {fam.label} > {var.label}")
-        w.geometry("900x420")
+        w.title(f"Test: {title}")
+        w.geometry("980x420" if len(cols) < 12 else "980x700")
         w.transient(self)
         txt = tk.Text(w, wrap='none', font=('Consolas', 9), padx=8, pady=6)
         sb = tk.Scrollbar(w, orient='vertical', command=txt.yview)
@@ -3569,7 +3596,7 @@ class MetricsDialog(tk.Toplevel):
         txt.tag_configure('bad', foreground=self.ERR)
         txt.tag_configure('good', foreground=self.OK)
         n = len(rows)
-        txt.insert('end', f"{fam.label} > {var.label}\n", 'bold')
+        txt.insert('end', f"{title}\n", 'bold')
         where = (f"the test sample ({sample_desc})" if sample_desc else
                  f"{n_files} file(s) of the open folder (first, middle and last cycle of each)")
         txt.insert('end', f"{n} cycle(s) from {where}, {secs:.1f} s. Settings as in the "
@@ -3580,8 +3607,20 @@ class MetricsDialog(tk.Toplevel):
         if not n:
             txt.insert('end', "No cycle could be analyzed.\n", 'bad')
             return
-        txt.insert('end', f"{'column':<34}{'filled':>9}{'median':>12}{'min':>12}{'max':>12}"
-                          f"   blank in\n", 'bold')
+        filled = {c: int(np.isfinite(np.array([r.get(c, np.nan) for r in rows], dtype=float)).sum())
+                  for c in cols}
+        if len(cols) > 1:
+            full = sum(1 for c in cols if filled[c] == n)
+            low = sum(1 for c in cols if filled[c] < n / 2)
+            txt.insert('end', f"{len(cols)} columns: {full} always filled, "
+                              f"{len(cols) - full - low} sometimes blank, "
+                              f"{low} blank in more than half of the cycles."
+                              + (" Least filled first." if weakest_first else "") + "\n\n",
+                       'bold')
+        if weakest_first:
+            cols = sorted(cols, key=lambda c: filled[c])   # stable: panel order among equals
+        txt.insert('end', f"{'column':<34}{'filled':>9}{'%':>6}{'median':>12}{'min':>12}"
+                          f"{'max':>12}   blank in\n", 'bold')
         for c in cols:
             v = np.array([r.get(c, np.nan) for r in rows], dtype=float)
             fin = v[np.isfinite(v)]
@@ -3589,7 +3628,7 @@ class MetricsDialog(tk.Toplevel):
             stats = (f"{np.median(fin):>12.5g}{fin.min():>12.5g}{fin.max():>12.5g}" if fin.size
                      else f"{'-':>12}{'-':>12}{'-':>12}")
             tag = 'good' if fin.size == n else ('bad' if fin.size < n / 2 else '')
-            txt.insert('end', f"{c:<34}{f'{fin.size}/{n}':>9}{stats}   "
+            txt.insert('end', f"{c:<34}{f'{fin.size}/{n}':>9}{100 * fin.size / n:>5.0f}%{stats}   "
                               + (", ".join(blank[:4]) + (" …" if len(blank) > 4 else "")) + "\n",
                        tag)
         txt.insert('end', "\n")
@@ -3607,7 +3646,8 @@ class MetricsDialog(tk.Toplevel):
                 for gname in groups:
                     v = np.array([r.get(c, np.nan) for r in rows if meas_of(r['file']) == gname],
                                  dtype=float)
-                    cells.append(f"{int(np.isfinite(v).sum())}/{v.size}")
+                    k = int(np.isfinite(v).sum())
+                    cells.append(f"{k}/{v.size} {100 * k / v.size:3.0f}%" if v.size else "-")
                 txt.insert('end', f"{c:<34}" + "".join(f"{x:>18}" for x in cells) + "\n")
             txt.insert('end', "\n")
 
