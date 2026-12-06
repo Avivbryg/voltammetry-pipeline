@@ -42,6 +42,7 @@ import threading
 # the shared numerics. Kept in their own module, without Tk, so the export can
 # be checked headless (tests/compare_exports.py).
 import metric_families as mf
+import metric_show
 import cv_core
 
 # Written into the settings record (<name>.settings.json) of every export.
@@ -3259,6 +3260,9 @@ class MetricsDialog(tk.Toplevel):
                                 font=('TkDefaultFont', 9, 'bold'), anchor='w')
             cb.pack(side='left')
             tk.Button(row, text="Test", command=test, padx=6, pady=0).pack(side='right')
+            if metric_show.supported(fam.key):
+                tk.Button(row, text="Show", command=lambda f=fam, v=var: ShowWindow(self, f, v),
+                          padx=6, pady=0).pack(side='right', padx=(0, 4))
             self.cards[(fam.key, var.key)] = (None, cb, [])
             return [cb]
         cb = tk.Checkbutton(parent, text=var.label, variable=vv, command=self._changed,
@@ -3268,6 +3272,9 @@ class MetricsDialog(tk.Toplevel):
         top = tk.Frame(card)
         top.pack(fill='x')
         tk.Button(top, text="Test", command=test, padx=6, pady=0).pack(side='right')
+        if metric_show.supported(fam.key):
+            tk.Button(top, text="Show", command=lambda f=fam, v=var: ShowWindow(self, f, v),
+                      padx=6, pady=0).pack(side='right', padx=(0, 4))
         tk.Label(top, text="Test: run only this on a few cycles of the open files",
                  fg=self.GREY, font=('TkDefaultFont', 8)).pack(side='right', padx=(0, 6))
         inner_widgets = []
@@ -3747,6 +3754,153 @@ class MetricsDialog(tk.Toplevel):
         if had_rows:
             messagebox.showinfo("Metrics", "The metric selection changed. The previous results "
                                            "were cleared: run the analysis again.")
+
+
+class ShowWindow(tk.Toplevel):
+    """What one variant measures, drawn on one real cycle with the values in
+    the Metrics form now (analyzer/metric_show.py): the window, threshold or
+    baseline, the fitted line or area, and the point found, with the values
+    and why a value is blank. Cycles from the test sample, else the open
+    folder."""
+
+    def __init__(self, metrics, fam, var):
+        super().__init__(metrics)
+        self.metrics, self.app, self.fam, self.var = metrics, metrics.app, fam, var
+        self.title(f"Show: {fam.label} > {var.label}")
+        self.geometry("1150x820")
+        self.transient(metrics)
+        sample = getattr(self.app, '_test_sample', None)
+        self.sample = sample
+        self.files = list(sample['files']) if sample else metrics._test_files()
+
+        bar = tk.Frame(self); bar.pack(fill='x', padx=8, pady=6)
+        tk.Label(bar, text="File").pack(side='left')
+        self.file_var = tk.StringVar()
+        self.file_box = ttk.Combobox(bar, textvariable=self.file_var, state='readonly', width=48,
+                                     values=[os.path.basename(f) for f in self.files])
+        self.file_box.pack(side='left', padx=(4, 10))
+        self.file_box.bind('<<ComboboxSelected>>', lambda e: self._file_changed())
+        tk.Label(bar, text="Cycle").pack(side='left')
+        tk.Button(bar, text="<", width=2, command=lambda: self._step(-1)).pack(side='left', padx=(4, 0))
+        self.cyc_var = tk.StringVar()
+        self.cyc_box = ttk.Combobox(bar, textvariable=self.cyc_var, state='readonly', width=7)
+        self.cyc_box.pack(side='left')
+        self.cyc_box.bind('<<ComboboxSelected>>', lambda e: self.redraw())
+        tk.Button(bar, text=">", width=2, command=lambda: self._step(1)).pack(side='left', padx=(0, 10))
+        tk.Label(bar, text="Curve").pack(side='left')
+        self.curve_var = tk.StringVar(value=fam.curves[0])
+        self.curve_box = ttk.Combobox(bar, textvariable=self.curve_var, state='readonly', width=6,
+                                      values=list(fam.curves))
+        self.curve_box.pack(side='left', padx=(4, 10))
+        self.curve_box.bind('<<ComboboxSelected>>', lambda e: self.redraw())
+        tk.Button(bar, text="Redraw with the form's values", command=self.redraw).pack(side='left')
+
+        self.txt = tk.Text(self, height=9, wrap='word', font=('TkDefaultFont', 9), padx=8, pady=6,
+                           relief='flat', bg='#fbfbfb')
+        self.txt.pack(side='bottom', fill='x', padx=8, pady=(0, 8))
+        self.txt.tag_configure('bold', font=('TkDefaultFont', 9, 'bold'))
+        self.txt.tag_configure('bad', foreground=MetricsDialog.ERR)
+        self.fig = Figure(figsize=(11, 6), dpi=90)
+        self.canvas = FigureCanvasTkAgg(self.fig, self)
+        NavigationToolbar2Tk(self.canvas, self).update()
+        self.canvas.get_tk_widget().pack(fill='both', expand=True, padx=8)
+
+        self._data = {}
+        if not self.files:
+            self._message("Open a folder with data first (Open Folder in the main window), or "
+                          "load a test sample (Test sample… in the Metrics panel).", bad=True)
+            return
+        self.file_box.current(0)
+        self._file_changed()
+
+    def _message(self, text, bad=False):
+        self.txt.config(state='normal')
+        self.txt.delete('1.0', 'end')
+        self.txt.insert('end', text, 'bad' if bad else '')
+        self.txt.config(state='disabled')
+
+    def _cycles_of(self, path):
+        """{cycle: (E, I, t)} and the OCV flag of a file (read once)."""
+        if path not in self._data:
+            if self.sample:
+                f = self.sample['files'][path]
+                self._data[path] = ({c: f['data'][c] for c in sorted(f['data'])}, f['ocv'])
+            else:
+                E, I, t, cyc, ocv = self.metrics._test_data(path)
+                self._data[path] = ({int(c): (E[cyc == c], I[cyc == c], t[cyc == c])
+                                     for c in sorted(set(cyc.tolist()))}, ocv)
+        return self._data[path]
+
+    def _file_changed(self):
+        path = self.files[self.file_box.current()]
+        try:
+            cycles, _ = self._cycles_of(path)
+        except Exception as e:
+            self._message(f"Could not read {os.path.basename(path)}: {e}", bad=True)
+            return
+        keys = list(cycles)
+        self.cyc_box.config(values=[str(c) for c in keys])
+        if keys:
+            self.cyc_box.current(len(keys) // 2)
+        self.redraw()
+
+    def _step(self, d):
+        n = len(self.cyc_box.cget('values'))
+        if n:
+            self.cyc_box.current(max(0, min(n - 1, self.cyc_box.current() + d)))
+            self.redraw()
+
+    def redraw(self):
+        sel, err = self.metrics._test_selection(self.fam, self.var)
+        if err:
+            self._message(err, bad=True)
+            return
+        built = [f for f in mf.build_families(sel) if f.key == self.fam.key]
+        if not built or not self.cyc_var.get():
+            self._message("Nothing to draw (no cycle, or the variant has no columns).", bad=True)
+            return
+        fam = built[0]
+        var = next(v for v in fam.variants if v.key == self.var.key)
+        curve = self.curve_var.get()
+        self.curve_box.config(values=list(fam.curves))   # the curves ticked in the form
+        if curve not in fam.curves:
+            curve = fam.curves[0]
+            self.curve_var.set(curve)
+        path = self.files[self.file_box.current()]
+        cycles, ocv = self._cycles_of(path)
+        c = int(self.cyc_var.get())
+        E, I, t = cycles[c]
+        smoother = lambda y: self.app._maybe_smooth(y, for_what='derivatives')
+        ctx = cv_core.cycle_context(E, I, t, ocv, os.path.basename(path), c,
+                                    self.metrics._test_settings(), sel, smoother=smoother)
+        if ctx is None:
+            self.fig.clear()
+            self.canvas.draw_idle()
+            self._message(f"Cycle {c} has no potential sweep (too few points).", bad=True)
+            return
+        self.fig.set_size_inches(11, 7.5 if var.key == 'ksigma' else 6)
+        try:
+            explain, lines, values = metric_show.draw(self.fig, ctx, fam, var, curve)
+        except Exception as e:
+            self.fig.clear()
+            self.canvas.draw_idle()
+            self._message(f"Could not draw this cycle: {type(e).__name__}: {e}", bad=True)
+            return
+        self.canvas.draw_idle()
+        self.txt.config(state='normal')
+        self.txt.delete('1.0', 'end')
+        self.txt.insert('end', "How it works: ", 'bold')
+        self.txt.insert('end', explain + "\n")
+        for ln in lines:
+            self.txt.insert('end', ln + "\n", 'bad' if ln.startswith('!') or 'Blank' in ln else '')
+        if values:
+            self.txt.insert('end', "Values: ", 'bold')
+            self.txt.insert('end', ",  ".join(
+                f"{k} = {('blank' if not np.isfinite(x) else f'{x:.5g}')}"
+                for k, x in values.items()) + "\n")
+        self.txt.insert('end', "Settings as in the form now (not yet applied); pH, reference "
+                               "and smoothing from the main window.", '')
+        self.txt.config(state='disabled')
 
 
 class TestSampleDialog(tk.Toplevel):

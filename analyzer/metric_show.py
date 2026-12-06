@@ -1,0 +1,454 @@
+"""
+What a metric variant measures, drawn on one real cycle.
+
+draw(fig, ctx, fam, variant, curve) draws on a matplotlib Figure, with the
+variant's own settings, how the value of one cycle comes about: the window,
+the threshold or baseline, the fitted line, the area integrated, and the
+point found. It returns the explanation and the values, for the text under
+the figure. No Tk here, so the same drawings can be saved as images for the
+guide.
+
+The geometry comes from the same functions the analysis uses
+(metric_families), so the picture shows what the column holds.
+"""
+
+import numpy as np
+
+import metric_families as mf
+
+# families that can be drawn (pilot: onset, peak integration, OER/UOR activity)
+SUPPORTED = ('onset', 'integration', 'activity')
+
+GREY = '#b8b8b8'
+LINE = '#1f5fa8'      # the branch the variant works on
+WIN = '#dfe9f6'       # the window it looks in
+BASE = '#2e8b57'      # baselines and fits
+MARK = '#c0392b'      # the result
+COLORS = ['#c0392b', '#d35400', '#8e44ad', '#16a085', '#2c3e50', '#7f8c8d', '#b7950b', '#1abc9c']
+
+# How each variant works, in a few lines (shown above the values).
+EXPLAIN = {
+    ('onset', 'percentile'):
+        "Inside the onset window, on the rising branch, the current range is I_min ... I_max. "
+        "For every percentile p the threshold is I_min + p% of that range; the onset is the "
+        "first potential where the current reaches it.",
+    ('onset', 'ksigma'):
+        "The positive curvature (d2I/dE2 > 0) is added up along the rising branch inside the "
+        "window (lower plot). Its first 20% of points give a baseline (mean and spread sigma); "
+        "the onset is the first potential where the sum stays above mean + k*sigma for the set "
+        "number of points: where the curve starts to bend upward.",
+    ('onset', 'abs'):
+        "The first potential on the rising branch, inside the window, where the current "
+        "reaches a fixed value (and stays there for the set number of points). Blank if the "
+        "current is already above it at the start of the window, or never gets there.",
+    ('onset', 'baseline'):
+        "A straight line is fitted to the rising branch in the baseline window (below the "
+        "redox peak) and extended. sigma is the scatter of the points around it. The onset is "
+        "the first potential in the onset window where the current exceeds the line by "
+        "n*sigma.",
+    ('onset', 'tangent'):
+        "The baseline line (fitted in the baseline window) and the tangent at the steepest "
+        "point of the rising branch in the onset window. The onset is where the two lines "
+        "cross.",
+    ('onset', 'dmax'):
+        "The potential of the steepest rise (largest dI/dE) and of the sharpest bend (largest "
+        "d2I/dE2) on the rising branch inside the window. Curves on the right axis, scaled to "
+        "their maximum.",
+    ('integration', 'cap'):
+        "Charge of the anodic peak (rising branch, anodic window) and the cathodic peak "
+        "(falling branch, cathodic window) above the capacitive current: the mean current of "
+        "that branch in the capacitive window, a horizontal line. Shaded: the area "
+        "integrated. The charge is integrated over time, so it is this area divided by the "
+        "scan rate.",
+    ('integration', 'lin'):
+        "Charge of each peak above a straight line joining the current at the two ends of "
+        "its window (a check of the main method). Shaded: the area integrated.",
+    ('integration', 'none'):
+        "Charge of each peak with nothing subtracted: everything between the curve and zero "
+        "current in the window (a check of the main method).",
+    ('activity', 'E_at_I'):
+        "The lowest potential from which on the current stays at or above each set value, "
+        "on the chosen sweep, over the whole scan (no window). Right: the same on a log scale, "
+        "where small currents are visible.",
+    ('activity', 'tafel'):
+        "Right: E against log10(I) on the chosen sweep (positive currents only). A straight "
+        "line is fitted in the Tafel window; its slope is the Tafel slope (mV per decade) and "
+        "R^2 tells how straight that stretch is. The window is the UOR one when the file name "
+        "contains one of the UOR names, else the OER one.",
+    ('activity', 'top'):
+        "The current at the highest potential reached on the rising branch: the mean of the "
+        "points within two potential steps of the top. Gives a value even when the scan stops "
+        "short of a fixed potential.",
+}
+
+
+def supported(fam_key):
+    return fam_key in SUPPORTED
+
+
+def _fmt(x, unit=''):
+    if x is None or not np.isfinite(x):
+        return 'blank'
+    return f"{x:.4g}{(' ' + unit) if unit else ''}"
+
+
+def _full(ax, c, title=None):
+    """The whole cycle in grey, as context."""
+    ax.plot(c.E, c.I, color=GREY, lw=1.0, label='whole cycle')
+    ax.axhline(0, color='#888888', lw=0.5)
+    ax.set_xlabel('E (V vs RHE)')
+    ax.set_ylabel('I (mA)')
+    if title:
+        ax.set_title(title, fontsize=9)
+
+
+def _branch(c, branch):
+    idx = mf.forward_indices(c.E) if branch == 'fwd' else mf.backward_indices(c.E)
+    return c.E[idx], c.I[idx]
+
+
+def _mark_v(ax, x, color, label=None):
+    if np.isfinite(x):
+        ax.axvline(x, color=color, lw=1.0, ls=':', label=label)
+
+
+def _ylim_around(ax, y, pad=0.15):
+    y = np.asarray(y, dtype=float)
+    y = y[np.isfinite(y)]
+    if y.size:
+        lo, hi = float(y.min()), float(y.max())
+        d = (hi - lo) or abs(hi) or 1.0
+        ax.set_ylim(lo - pad * d, hi + pad * d)
+
+
+def _blank(ax, color, what, why=''):
+    """A legend entry for a value that came out blank, with the reason."""
+    ax.plot([], [], ls='--', color=color, label=f"{what}: blank" + (f" ({why})" if why else ''))
+
+
+def _why_blank(y, thr):
+    """Why a first-crossing of `thr` (rising, E-sorted values y) is blank."""
+    y = np.asarray(y, dtype=float)
+    y = y[np.isfinite(y)]
+    if not y.size:
+        return 'no points'
+    if y[0] >= thr:
+        return 'already above it at the start'
+    if y.max() < thr:
+        return 'never reached'
+    return 'does not stay above it long enough'
+
+
+# ---------------------------------------------------------------- onset
+
+def _onset(fig, ctx, v, curve, values):
+    c = ctx.curve(curve)
+    lo, hi = mf._onset_window(ctx, v)
+    key = v.key
+    lines = [f"Onset window {lo:g}-{hi:g} V."]
+    if key == 'ksigma':
+        ax0, ax1 = fig.add_subplot(2, 2, 1), fig.add_subplot(2, 2, 2)
+        ax2 = fig.add_subplot(2, 1, 2)
+    else:
+        ax0, ax1 = fig.add_subplot(1, 2, 1), fig.add_subplot(1, 2, 2)
+        ax2 = None
+    _full(ax0, c, 'Whole cycle')
+    ax0.axvspan(lo, hi, color=WIN, zorder=0, label='onset window')
+
+    # detail: the rising branch, from the baseline window (if any) to the top of the window
+    bw = v.params.get('baseline_window')
+    d_lo = min(lo, bw[0]) if bw else lo
+    Ef, If = mf.forward_window(c.E, c.I, d_lo, hi)
+    Ew, Iw = mf.forward_window(c.E, c.I, lo, hi)
+    ax1.axvspan(lo, hi, color=WIN, zorder=0)
+    ax1.plot(Ef, If, color=LINE, lw=1.4, label='rising branch')
+    ax1.set_xlabel('E (V vs RHE)')
+    ax1.set_ylabel('I (mA)')
+    ax1.set_title('Rising branch, detail', fontsize=9)
+
+    if key == 'percentile':
+        # as onset_percentiles: the cycle up to its highest potential, in the window
+        k_top = int(np.argmax(c.E))
+        Ep, Ip = c.E[:k_top + 1], c.I[:k_top + 1]
+        mp = (Ep >= lo) & (Ep <= hi) & np.isfinite(Ep) & np.isfinite(Ip)
+        if mp.sum() >= 5:
+            i0, i1 = float(np.min(Ip[mp])), float(np.max(Ip[mp]))
+            ax1.axhline(i0, color='#999999', lw=0.7, ls='--')
+            ax1.axhline(i1, color='#999999', lw=0.7, ls='--')
+            for j, p in enumerate(v.params['percentiles']):
+                thr = i0 + p / 100.0 * (i1 - i0)
+                e = values.get(f'onset_{curve}_E_p{mf._ekey(p)}', np.nan)
+                col = COLORS[j % len(COLORS)]
+                ax1.axhline(thr, color=col, lw=0.8, ls='--')
+                if np.isfinite(e):
+                    ax1.plot([e], [thr], 'o', color=col, label=f'p{p:g}: {e:.3f} V')
+                    _mark_v(ax0, e, col)
+                else:
+                    _blank(ax1, col, f'p{p:g}')
+            lines.append(f"I_min {i0:.4g} mA, I_max {i1:.4g} mA in the window.")
+
+    elif key == 'abs':
+        ax1.set_yscale('symlog', linthresh=max(min(v.params['thresholds_mA']) / 5, 1e-6))
+        for j, x in enumerate(v.params['thresholds_mA']):
+            e = values.get(f'onset_abs{mf._ekey(x)}mA_{curve}', np.nan)
+            col = COLORS[j % len(COLORS)]
+            ax1.axhline(x, color=col, lw=0.8, ls='--')
+            if np.isfinite(e):
+                ax1.plot([e], [x], 'o', color=col, label=f'{x:g} mA: {e:.3f} V')
+                _mark_v(ax0, e, col)
+            else:
+                _blank(ax1, col, f'{x:g} mA', _why_blank(Iw, x))
+        if Iw.size:
+            lines.append(f"Current at the start of the window: {Iw[0]:.4g} mA "
+                         f"(symmetric log scale on the right).")
+
+    elif key in ('baseline', 'tangent'):
+        a, b, sd, n = mf._baseline(ctx, curve, bw)
+        ax1.axvspan(bw[0], bw[1], color='#e3f1e8', zorder=0, label='baseline window')
+        ax0.axvspan(bw[0], bw[1], color='#e3f1e8', zorder=0)
+        if np.isfinite(a):
+            xs = np.array([d_lo, hi])
+            ax1.plot(xs, a * xs + b, color=BASE, lw=1.2, label='baseline line')
+            lines.append(f"Baseline: I = {a:.4g}*E + {b:.4g} mA from {n} points, "
+                         f"sigma {sd:.3g} mA.")
+        else:
+            lines.append("Baseline: too few points in the baseline window.")
+        if key == 'baseline' and np.isfinite(a):
+            for j, k in enumerate(v.params['n_sigmas']):
+                col = COLORS[j % len(COLORS)]
+                xs = np.array([lo, hi])
+                ax1.plot(xs, a * xs + b + k * sd, color=col, lw=0.8, ls='--')
+                e = values.get(f'onset_base{mf._ekey(k)}sd_{curve}', np.nan)
+                if np.isfinite(e):
+                    ax1.plot([e], [a * e + b + k * sd], 'o', color=col,
+                             label=f'{k:g} sigma: {e:.3f} V')
+                    _mark_v(ax0, e, col)
+                else:
+                    _blank(ax1, col, f'{k:g} sigma',
+                           _why_blank(Iw - (a * Ew + b), k * sd) if Ew.size else '')
+        if key == 'tangent' and np.isfinite(a) and Ew.size >= 5:
+            Is = ctx.smooth_derivatives(Iw) if ctx.smooth_derivatives else Iw
+            d1 = mf.safe_gradient(Is, Ew)
+            if np.any(np.isfinite(d1)):
+                kk = int(np.nanargmax(d1))
+                s, Es, Ys = float(d1[kk]), float(Ew[kk]), float(Is[kk])
+                e = values.get(f'onset_tangent_{curve}', np.nan)
+                x0 = e if np.isfinite(e) else lo
+                xs = np.array([min(x0, Es) - 0.01, min(hi, Es + 0.03)])
+                ax1.plot(xs, Ys + s * (xs - Es), color='#8e44ad', lw=1.2,
+                         label='tangent at steepest point')
+                ax1.plot([Es], [Ys], 's', color='#8e44ad')
+                lines.append(f"Steepest point {Es:.3f} V, slope {s:.4g} mA/V.")
+                if np.isfinite(e):
+                    ax1.plot([e], [a * e + b], 'o', color=MARK, label=f'onset {e:.3f} V')
+                    _mark_v(ax0, e, MARK)
+                else:
+                    lines.append("Blank: the tangent is not steeper than the baseline, or the "
+                                 "lines cross above the steepest point.")
+        _ylim_around(ax1, If)
+
+    elif key == 'dmax':
+        if Ew.size >= 5:
+            Is = ctx.smooth_derivatives(Iw) if ctx.smooth_derivatives else Iw
+            d1 = mf.safe_gradient(Is, Ew)
+            d2 = mf.safe_gradient(d1, Ew)
+            axr = ax1.twinx()
+            for y, col, lab in ((d1, '#d35400', 'dI/dE'), (d2, '#8e44ad', 'd2I/dE2')):
+                mx = np.nanmax(np.abs(y)) if np.any(np.isfinite(y)) else 0
+                if mx > 0:
+                    axr.plot(Ew, y / mx, color=col, lw=0.9, label=f'{lab} (scaled)')
+            axr.set_ylabel('scaled derivative')
+            axr.legend(fontsize=7, loc='lower right')
+        for name, col in ((f'onset_dImax_{curve}', '#d35400'), (f'onset_d2Imax_{curve}', '#8e44ad')):
+            e = values.get(name, np.nan)
+            if np.isfinite(e):
+                ax1.axvline(e, color=col, lw=1.0, ls=':', label=f'{name.split("_")[1]}: {e:.3f} V')
+                _mark_v(ax0, e, col)
+
+    elif key == 'ksigma':
+        tr = mf.k_sigma_trace(c.E, c.I, lo, hi, True, ctx.smooth_derivatives)
+        if tr is None:
+            lines.append("Fewer than 10 points in the window: nothing to compute.")
+        else:
+            Ek, integ, n0, mu, sd = tr
+            ax2.plot(Ek, integ, color=LINE, lw=1.3, label='sum of positive curvature')
+            ax2.axvspan(Ek[0], Ek[n0 - 1], color='#e3f1e8', zorder=0, label='baseline (first 20%)')
+            for j, k in enumerate(v.params['ks']):
+                col = COLORS[j % len(COLORS)]
+                ax2.axhline(mu + k * sd, color=col, lw=0.7, ls='--')
+                e = values.get(f'onset_{curve}_E_k{mf._ekey(k)}', np.nan)
+                if np.isfinite(e):
+                    ax2.plot([e], [np.interp(e, Ek, integ)], 'o', color=col, label=f'k={k:g}: {e:.3f} V')
+                    ax1.axvline(e, color=col, lw=0.8, ls=':')
+                    _mark_v(ax0, e, col)
+                else:
+                    _blank(ax2, col, f'k={k:g}', 'the sum never stays above it')
+            ax2.set_xlabel('E (V vs RHE)')
+            ax2.set_ylabel('cumulative d2I/dE2 > 0')
+            ax2.legend(fontsize=7, loc='upper left', ncol=2)
+            lines.append(f"Baseline of the sum: mean {mu:.3g}, sigma {sd:.3g} "
+                         f"({n0} points); {mf._min_run(ctx, v)} points in a row.")
+
+    if key in ('abs', 'baseline'):
+        lines.append(f"Points in a row above the threshold: {mf._min_run(ctx, v)}.")
+    ax1.legend(fontsize=7, loc='upper left')
+    ax0.legend(fontsize=7, loc='upper left')
+    return lines
+
+
+# ---------------------------------------------------------------- integration
+
+def _integration(fig, ctx, v, curve, values):
+    c = ctx.curve(curve)
+    a_lo, a_hi = v.params.get('an_window') or ctx.an_window
+    c_lo, c_hi = v.params.get('cath_window') or ctx.cath_window
+    kind = mf._INTEG_BASELINE[v.key]
+    ax = fig.add_subplot(1, 1, 1)
+    _full(ax, c, None)
+    lines = [f"Anodic window {a_lo:g}-{a_hi:g} V (rising branch), "
+             f"cathodic window {c_lo:g}-{c_hi:g} V (falling branch)."]
+    i_f = i_b = np.nan
+    if kind == 'const':
+        cw = tuple(v.params.get('cap_window') or ctx.cap_window)
+        i_f, i_b = ctx.capacitive(curve, cw)
+        ax.axvspan(cw[0], cw[1], color='#e3f1e8', zorder=0, label='capacitive window')
+        lines.append(f"Capacitive window {cw[0]:g}-{cw[1]:g} V: mean current "
+                     f"{_fmt(i_f, 'mA')} rising, {_fmt(i_b, 'mA')} falling.")
+    for br, lo, hi, base_val, col, name in (('fwd', a_lo, a_hi, i_f, '#c0392b', 'Qa'),
+                                             ('bwd', c_lo, c_hi, i_b, '#1f5fa8', 'Qc')):
+        ax.axvspan(lo, hi, color=WIN, alpha=0.6, zorder=0)
+        segs = mf.branch_segments(c.E, br, lo, hi)
+        if not segs:
+            continue
+        idx = np.concatenate(segs)
+        if kind == 'const':
+            if not np.isfinite(base_val):
+                continue
+            base = lambda e, bv=base_val: np.full_like(e, bv)
+        elif kind == 'linear':
+            i_lo, i_hi = idx[np.argmin(c.E[idx])], idx[np.argmax(c.E[idx])]
+            e0, e1, y0, y1 = c.E[i_lo], c.E[i_hi], c.I[i_lo], c.I[i_hi]
+            if not e1 > e0:
+                continue
+            base = lambda e, e0=e0, e1=e1, y0=y0, y1=y1: y0 + (y1 - y0) * (e - e0) / (e1 - e0)
+        else:
+            base = lambda e: np.zeros_like(e)
+        for s in segs:
+            ax.plot(c.E[s], c.I[s], color=col, lw=1.5)
+            ax.plot(c.E[s], base(c.E[s]), color=BASE, lw=1.2)
+            ax.fill_between(c.E[s], c.I[s], base(c.E[s]), color=col, alpha=0.25)
+        ax.plot([], [], color=col, lw=6, alpha=0.3,
+                label=f"{name} = {_fmt(values.get(f'{name}_{v.key}_{curve}'), 'mA*s')}")
+    ax.plot([], [], color=BASE, lw=1.2, label='baseline')
+    ax.legend(fontsize=8, loc='upper left')
+    sr = ctx.scan_rate()
+    lines.append(f"Scan rate {sr * 1000:.3g} mV/s." if np.isfinite(sr) else "Scan rate unknown.")
+    return lines
+
+
+# ---------------------------------------------------------------- activity
+
+def _activity(fig, ctx, v, curve, values):
+    c = ctx.curve(curve)
+    ax0, ax1 = fig.add_subplot(1, 2, 1), fig.add_subplot(1, 2, 2)
+    _full(ax0, c, 'Whole cycle')
+    lines = []
+    if v.key == 'E_at_I':
+        br = v.params.get('branch') or 'forward'
+        Eb, Ib = mf.branch_window(c.E, c.I, float(np.nanmin(c.E)), float(np.nanmax(c.E)), br)
+        ax0.plot(Eb, Ib, color=LINE, lw=1.3, label=f'{br} sweep')
+        pos = Ib > 0
+        ax1.semilogy(Eb[pos], Ib[pos], color=LINE, lw=1.3)
+        ax1.set_xlabel('E (V vs RHE)')
+        ax1.set_ylabel('I (mA), log scale')
+        ax1.set_title(f'{br} sweep, positive currents', fontsize=9)
+        for j, x in enumerate(v.params['currents_mA']):
+            col = COLORS[j % len(COLORS)]
+            e = values.get(f'act_E_at_{mf._ekey(x)}mA_{mf._br(v)}_{curve}', np.nan)
+            ax1.axhline(x, color=col, lw=0.8, ls='--')
+            if np.isfinite(e):
+                ax1.plot([e], [x], 'o', color=col, label=f'{x:g} mA: {e:.3f} V')
+                _mark_v(ax0, e, col)
+            else:
+                _blank(ax1, col, f'{x:g} mA', _why_blank(Ib, x))
+        lines.append(f"Points in a row: {mf._min_run(ctx, v)}.")
+    elif v.key == 'tafel':
+        br = v.params.get('branch') or 'backward'
+        win, reaction = mf.tafel_window_for(ctx.file, v.params)
+        Eb, Ib = mf.branch_window(c.E, c.I, float(np.nanmin(c.E)), float(np.nanmax(c.E)), br)
+        ax0.plot(Eb, Ib, color=LINE, lw=1.3, label=f'{br} sweep')
+        ax0.axvspan(win[0], win[1], color=WIN, zorder=0, label=f'{reaction} Tafel window')
+        pos = Ib > 0
+        x, y = np.log10(Ib[pos]), Eb[pos]
+        ax1.plot(x, y, '.', color=GREY, ms=3)
+        m = (y >= win[0]) & (y <= win[1])
+        ax1.plot(x[m], y[m], '.', color=LINE, ms=4, label='points in the window')
+        slope = values.get(f'act_tafel_{mf._br(v)}_mVdec_{curve}', np.nan)
+        r2 = values.get(f'act_tafel_{mf._br(v)}_R2_{curve}', np.nan)
+        if np.isfinite(slope) and m.sum() >= 2:
+            bb, aa = np.polyfit(x[m], y[m], 1)
+            xs = np.array([x[m].min(), x[m].max()])
+            ax1.plot(xs, aa + bb * xs, color=MARK, lw=1.5,
+                     label=f'{slope:.0f} mV/dec, R2 {r2:.3f}')
+        elif not np.isfinite(slope):
+            in_win = (Eb >= win[0]) & (Eb <= win[1])
+            lines.append(f"Blank: {int(m.sum())} point(s) with positive current in the window "
+                         f"on this sweep ({int(in_win.sum())} in all); at least 5 are needed. "
+                         f"Try the other sweep or another window.")
+        ax1.axhspan(win[0], win[1], color=WIN, zorder=0)
+        ax1.set_xlabel('log10(I / mA)')
+        ax1.set_ylabel('E (V vs RHE)')
+        ax1.set_title(f'Tafel plot, {br} sweep', fontsize=9)
+        lines.append(f"{reaction} window {win[0]:g}-{win[1]:g} V "
+                     f"({'name contains a UOR name' if reaction == 'UOR' else 'no UOR name in the file name'}); "
+                     f"{int(m.sum())} points in it.")
+    elif v.key == 'top':
+        Ef, If = _branch(c, 'fwd')
+        ax0.plot(Ef, If, color=LINE, lw=1.3, label='rising branch')
+        i_top = values.get(f'act_I_top_{curve}', np.nan)
+        e_top = values.get(f'act_E_top_{curve}', np.nan)
+        ok = np.isfinite(Ef) & np.isfinite(If)
+        Ef, If = Ef[ok], If[ok]
+        if Ef.size > 2 and np.isfinite(e_top):
+            step = np.median(np.abs(np.diff(Ef))) or 1e-3
+            m = Ef >= e_top - 2.0 * step
+            near = Ef >= e_top - 0.08
+            ax1.plot(Ef[near], If[near], '.-', color=LINE, ms=3, lw=0.8)
+            ax1.plot(Ef[m], If[m], 'o', color=MARK, ms=5, label=f'{int(m.sum())} points averaged')
+            ax1.axhline(i_top, color=MARK, lw=0.8, ls='--', label=f'I_top {i_top:.4g} mA')
+            ax0.plot([e_top], [i_top], 'o', color=MARK)
+            lines.append(f"Top of the scan {e_top:.3f} V, potential step {step * 1000:.2g} mV.")
+        ax1.set_xlabel('E (V vs RHE)')
+        ax1.set_ylabel('I (mA)')
+        ax1.set_title('Top of the rising branch', fontsize=9)
+    ax0.legend(fontsize=7, loc='upper left')
+    if ax1.get_legend_handles_labels()[0]:
+        ax1.legend(fontsize=7, loc='upper left')
+    return lines
+
+
+_DRAW = {'onset': _onset, 'integration': _integration, 'activity': _activity}
+
+
+def draw(fig, ctx, fam, v, curve):
+    """Draw variant `v` of family `fam` (as built by mf.build_families, with
+    the settings to show) on cycle `ctx`, curve 'raw' or 'corr'. Returns
+    (explanation, [lines about this cycle], {column: value})."""
+    fig.clear()
+    c = ctx.curve(curve)
+    if c is None:
+        ax = fig.add_subplot(1, 1, 1)
+        ax.text(0.5, 0.5, f"No '{curve}' curve for this cycle (the OER correction is not "
+                          f"valid here).", ha='center', va='center', transform=ax.transAxes)
+        ax.set_axis_off()
+        return EXPLAIN.get((fam.key, v.key), ''), [], {}
+    values = fam.compute(ctx, v, curve)
+    lines = _DRAW[fam.key](fig, ctx, v, curve, values)
+    fig.suptitle(f"{fam.label} - {v.label}  |  {ctx.file}, cycle {ctx.cycle}, {curve}",
+                 fontsize=10)
+    fig.tight_layout()
+    for k, s, d in ctx.flags:
+        if s in values:
+            title, _advice = mf.CHECKS.get(k, (k, ''))
+            lines.append(f"! {title} - {s}: {d}")
+    return EXPLAIN.get((fam.key, v.key), fam.description), lines, values
