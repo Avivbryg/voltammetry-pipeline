@@ -3921,8 +3921,25 @@ class ShowWindow(tk.Toplevel):
         self.canvas.get_tk_widget().pack(fill='both', expand=True)
 
         # right, top: the experiments, worst fit first
-        tk.Label(right, text="Experiments by group, worst fit first (Ctrl / Shift to select several)",
+        tk.Label(right, text="Experiments, worst fit first (Ctrl / Shift to select several)",
                  font=('TkDefaultFont', 9, 'bold'), anchor='w').pack(fill='x')
+        vf = tk.Frame(right); vf.pack(fill='x', pady=(2, 2))
+        tk.Label(vf, text="Show:").pack(side='left')
+        self.view_group = metrics.group
+        self.view_var = tk.StringVar(value=self.view_group)
+        for g in mf.GROUPS:
+            tk.Radiobutton(vf, text=g, value=g, variable=self.view_var, indicatoron=0, padx=8,
+                           selectcolor='#c9dcf2',
+                           command=lambda: self._set_view_group(self.view_var.get())
+                           ).pack(side='left', padx=(4, 0))
+        tk.Label(vf, text="   Cycles:").pack(side='left')
+        self.ncyc_var = tk.StringVar(value=self.ALL_CYCLES)
+        self.ncyc_box = ttk.Combobox(vf, textvariable=self.ncyc_var, state='readonly', width=18)
+        self.ncyc_box.pack(side='left', padx=(4, 0))
+        self.ncyc_box.bind('<<ComboboxSelected>>', lambda e: self._view_changed())
+        # the Metrics tab and the experiments shown go together
+        self._group_trace = metrics.group_var.trace_add(
+            'write', lambda *_: self.after_idle(self._set_view_group, metrics.group_var.get()))
         lf = tk.Frame(right); lf.pack(fill='x')
         cols = ('fit', 'filled', 'warn', 'noise')
         self.tree = ttk.Treeview(lf, columns=cols, height=9, selectmode='extended')
@@ -3964,6 +3981,10 @@ class ShowWindow(tk.Toplevel):
         self._cache = {}                         # (path, cycle) -> ({col: value}, warned)
         self._scores = {}                        # path -> fit_score dict
         self._state = None                       # the settings now (see _read_state)
+        self._ncyc = {}                          # path -> number of cycles in the file
+        if sample:
+            for p_, f_ in sample['files'].items():
+                self._ncyc[p_] = len(f_.get('cycles_all') or f_['data'])
         self._gen = 0
         self.draw_path = None
         self.tree.tag_configure('group', font=('TkDefaultFont', 9, 'bold'), background='#eef3fa')
@@ -3973,12 +3994,14 @@ class ShowWindow(tk.Toplevel):
         for p in self.files:
             self.tree.insert(self.GROUP_ROW + 'OER', 'end', iid=p, text=os.path.basename(p),
                              values=('…', '', '', ''))
+        self._set_tune_group(self.view_group)
+        self._update_cycle_choices()
         self._regroup(self.metrics._read()[0])
         if not self.files:
             self._message("Open a folder with data first (Open Folder in the main window), or "
                           "load a test sample (Test sample… in the Metrics panel).", bad=True)
             return
-        self.tree.selection_set(self.files[0])   # -> _selection_changed -> redraw
+        self._show_first()
 
     # ---------- tuning: the variant's settings, linked to the Metrics form ----------
     STEPS_MV = ('5', '10', '20', '50')
@@ -4010,15 +4033,11 @@ class ShowWindow(tk.Toplevel):
         ttk.Combobox(top, textvariable=self.step_var, values=self.STEPS_MV, width=4,
                      state='readonly').pack(side='left', padx=(4, 0))
         tk.Button(top, text="Undo changes", command=self._tune_undo).pack(side='right')
-        tk.Label(top, text="   values of:").pack(side='left')
-        self.tune_group_var = tk.StringVar(value='OER')
-        for g in mf.GROUPS:
-            tk.Radiobutton(top, text=g, value=g, variable=self.tune_group_var, indicatoron=0,
-                           padx=8, selectcolor='#c9dcf2',
-                           command=lambda: self._set_tune_group(self.tune_group_var.get())
-                           ).pack(side='left', padx=(4, 0))
-        self.tune_group_note = tk.Label(top, text="", fg=MetricsDialog.GREY)
-        self.tune_group_note.pack(side='left', padx=(6, 0))
+        tk.Label(top, text="   values of the").pack(side='left')
+        self.tune_group_label = tk.Label(top, text="OER", font=('TkDefaultFont', 9, 'bold'))
+        self.tune_group_label.pack(side='left', padx=(4, 0))
+        tk.Label(top, text="tab (the experiments shown on the right)",
+                 fg=MetricsDialog.GREY).pack(side='left', padx=(4, 0))
         for name, sp in spec.items():
             sv = self._pvar('OER', name)
             row = tk.Frame(box); row.pack(fill='x', pady=1)
@@ -4049,19 +4068,18 @@ class ShowWindow(tk.Toplevel):
     def _pvar(self, group, name):
         return self.metrics.pvars[group][(self.fam.key, self.var.key, name)]
 
-    def _set_tune_group(self, g, note=''):
+    def _set_tune_group(self, g):
         """Edit the OER or the UOR values in the Tune panel."""
         self.tune_group = g
-        if not hasattr(self, 'tune_group_var'):
+        if not hasattr(self, 'tune_group_label'):
             return
-        self.tune_group_var.set(g)
+        self.tune_group_label.config(text=g)
         for name, w in self._tune_widgets.items():
             sv = self._pvar(g, name)
             if isinstance(w, tk.Checkbutton):
                 w.config(variable=sv)
             else:
                 w.config(textvariable=sv)
-        self.tune_group_note.config(text=note)
 
     def _auto_source(self, name):
         if name == 'cap_window':
@@ -4118,6 +4136,11 @@ class ShowWindow(tk.Toplevel):
             self._pvar(g, name).set(text)
 
     def destroy(self):
+        if getattr(self, '_group_trace', None):
+            try:
+                self.metrics.group_var.trace_remove('write', self._group_trace)
+            except Exception:
+                pass
         for sv, tid in getattr(self, '_tune_traces', []):
             try:
                 sv.trace_remove('write', tid)
@@ -4153,6 +4176,7 @@ class ShowWindow(tk.Toplevel):
                 self._data.popitem(last=False)
         self._data[path] = out
         self._keys[path] = list(out[0])
+        self._ncyc.setdefault(path, len(out[0]))
         return out
 
     def _spread(self, path, n):
@@ -4221,20 +4245,102 @@ class ShowWindow(tk.Toplevel):
             vals = {}
         self._cache[(path, c)] = ({col: vals.get(col, np.nan) for col in st['cols']}, warned)
 
+    # ---------- which experiments are listed ----------
+    ALL_CYCLES = 'any number'
+
+    def _sel_now(self):
+        return self._state['sel'] if self._state else self.metrics._read()[0]
+
+    def _cycle_filter(self):
+        """The number of cycles chosen, or None (any)."""
+        head = self.ncyc_var.get().split(' ')[0]
+        return int(head) if head.isdigit() else None
+
+    def _in_view(self, sel=None):
+        """The experiments listed: those of the group shown (the Metrics tab)
+        with the number of cycles chosen (files not read yet have no number:
+        they are listed only with 'any number')."""
+        sel = sel or self._sel_now()
+        n = self._cycle_filter()
+        return [p for p in self.files if mf.group_of(p, sel) == self.view_group
+                and (n is None or self._ncyc.get(p) == n)]
+
+    def _update_cycle_choices(self):
+        """The cycle numbers of the group's experiments, with how many have each."""
+        sel = self._sel_now()
+        mine = [p for p in self.files if mf.group_of(p, sel) == self.view_group]
+        counts = collections.Counter(self._ncyc[p] for p in mine if p in self._ncyc)
+        unknown = len(mine) - sum(counts.values())
+        values = [f"{self.ALL_CYCLES} ({len(mine)})"] + [
+            f"{k} cycles ({counts[k]})" for k in sorted(counts)]
+        if unknown:
+            values[0] = f"{self.ALL_CYCLES} ({len(mine)}; {unknown} not read yet)"
+        self.ncyc_box.config(values=values)
+        n = self._cycle_filter()
+        now = next((v for v in values[1:] if n is not None and v.split(' ')[0] == str(n)),
+                   None)
+        self.ncyc_var.set(now or values[0])
+
+    def _set_view_group(self, g):
+        """List the experiments of group g, and show its tab in Metrics."""
+        if not self.winfo_exists() or g not in mf.GROUPS:
+            return
+        if self.metrics.group != g:
+            self.metrics._set_group(g)             # -> trace -> here again, same g
+        if g == self.view_group and self.view_var.get() == g:
+            return
+        self.view_group = g
+        self.view_var.set(g)
+        self._set_tune_group(g)
+        self._update_cycle_choices()
+        self._view_changed()
+
+    def _view_changed(self):
+        self._regroup(self._sel_now())
+        shown = self._in_view()
+        hidden = [p for p in self.tree.selection() if p not in shown
+                  and not p.startswith(self.GROUP_ROW)]
+        if hidden:
+            self.tree.selection_remove(*hidden)
+        self._last_sel = [p for p in getattr(self, '_last_sel', []) if p in shown]
+        if self.draw_path in shown:
+            self._plan()
+        else:
+            self._show_first()
+
+    def _show_first(self):
+        shown = self._in_view()
+        if shown:
+            first = self.tree.get_children(self.GROUP_ROW + self.view_group)[0]
+            self.tree.selection_set(first)         # -> _selection_changed -> redraw
+            self.tree.focus(first)
+            return
+        other = [g for g in mf.GROUPS if g != self.view_group
+                 and any(mf.group_of(p, self._sel_now()) == g for p in self.files)]
+        self._message(f"No {self.view_group} experiments " +
+                      ("with this number of cycles." if self._cycle_filter() is not None else
+                       "here" + (f" (only {other[0]}: choose {other[0]} above)." if other
+                                 else ".")), bad=True)
+        self._plan()
+
     # ---------- the cycle drawn on the left ----------
     GROUP_ROW = 'group:'
 
     def _regroup(self, sel):
-        """Each experiment under its group's header (OER / UOR, from the UOR
-        names of the form), worst fit first within a group; a header shows
-        how many experiments it has and their median fit."""
+        """The experiments in view under their group's header (OER / UOR,
+        from the UOR names of the form), worst fit first; the header shows
+        how many there are and their median fit. The rest are detached."""
+        shown = set(self._in_view(sel))
+        for p in self.files:
+            if p not in shown:
+                self.tree.detach(p)                             # other group / cycles
         for g in mf.GROUPS:
-            kids = [p for p in self.files if mf.group_of(p, sel) == g]
+            kids = [p for p in self.files if p in shown and mf.group_of(p, sel) == g]
             head = self.GROUP_ROW + g
-            if kids:
-                self.tree.move(head, '', mf.GROUPS.index(g))   # (back) at the top level
+            if g == self.view_group:
+                self.tree.move(head, '', 0)                     # (back) at the top level
             else:
-                self.tree.detach(head)                          # no experiments: hidden
+                self.tree.detach(head)                          # the other tab's experiments
 
             def rank(p):
                 f = self._scores[p]['fit'] if p in self._scores else np.nan
@@ -4273,7 +4379,7 @@ class ShowWindow(tk.Toplevel):
         g = self._group(path)
         self.file_label.config(text=f"[{g}] {os.path.basename(path)}")
         self.tree.see(path)
-        self._set_tune_group(g, f"(this experiment is a {g} measurement)")
+        self._set_tune_group(g)
         try:
             self._cycles_of(path)
         except Exception as e:
@@ -4301,7 +4407,8 @@ class ShowWindow(tk.Toplevel):
             self._scores.clear()
             for p in self.files:
                 self.tree.item(p, values=('…', '', '', ''), tags=())
-            self._regroup(st['sel'])           # the UOR names may have changed
+            self._update_cycle_choices()       # the UOR names may have changed
+            self._regroup(st['sel'])
             self.tcol_box.config(values=st['cols'])
             if self.tcol_var.get() not in st['cols']:
                 self.tcol_var.set(st['cols'][0])
@@ -4360,7 +4467,16 @@ class ShowWindow(tk.Toplevel):
 
     def _tasks(self):
         selected = self._selected()
-        for group, n in ((selected, self.RATE_CYCLES), (self.files, self.RATE_CYCLES),
+        shown = self._in_view()
+        sel = self._sel_now()
+        # files of the group not read yet: read for their number of cycles
+        unread = [p for p in self.files if p not in self._ncyc
+                  and mf.group_of(p, sel) == self.view_group]
+        for p in unread:
+            if self._cycle_filter() is None:
+                break                    # listed anyway: read with the rating below
+            yield ('read', p, None)
+        for group, n in ((selected, self.RATE_CYCLES), (shown, self.RATE_CYCLES),
                          (selected, self.TREND_MAX)):
             for p in group:
                 if p not in self._keys:
@@ -4376,6 +4492,7 @@ class ShowWindow(tk.Toplevel):
             return                               # replaced by a newer plan
         t0 = time.perf_counter()
         busy = False
+        n_known = len(self._ncyc)
         for kind, p, c in self._tasks():
             busy = True
             if kind == 'read':
@@ -4384,6 +4501,7 @@ class ShowWindow(tk.Toplevel):
                     self._cycles_of(p)
                 except Exception:
                     self._keys[p] = []
+                    self._ncyc.setdefault(p, 0)
                     self.tree.item(p, values=('error', '', '', ''), tags=('bad',))
             else:
                 self._compute(p, c)
@@ -4391,14 +4509,18 @@ class ShowWindow(tk.Toplevel):
                 break
         else:
             busy = False
+        if len(self._ncyc) != n_known:           # new cycle numbers known
+            self._update_cycle_choices()
+            self._regroup(self._sel_now())
         self._update_scores()
         self._trend_draw()
+        shown = self._in_view()
         if busy:
-            n_done = sum(1 for p in self.files if p in self._scores)
-            self.status.config(text=f"computing… rated {n_done}/{len(self.files)} experiments")
+            n_done = sum(1 for p in shown if p in self._scores)
+            self.status.config(text=f"computing… rated {n_done}/{len(shown)} experiments")
             self.after(1, self._work, gen)
         else:
-            self.status.config(text=f"done: {len(self.files)} experiments rated")
+            self.status.config(text=f"done: {len(shown)} experiments rated")
 
     def _update_scores(self):
         changed = False
