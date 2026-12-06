@@ -755,24 +755,25 @@ class MetricFamily:
 
 # ---- Peaks ----
 
-def peak_fwhm(E, I, t_unused, branch, lo, hi, kind='anodic'):
-    """Full width at half maximum (V) of the peak on one branch inside
-    [lo, hi], after subtracting the straight line between the current at the
-    two window ends. Returns (fwhm, E of the peak top). NaN when the half
-    height is not reached on both sides inside the window (the peak is not
-    entirely inside it)."""
+def peak_fwhm_parts(E, I, branch, lo, hi, kind='anodic'):
+    """The geometry of peak_fwhm, for drawing too: a dict with 'fwhm' and
+    'E_top' (NaN when not found), and when there is a peak 'E' (window
+    points, sorted), 'base' (the straight baseline there), 'half' (half the
+    height above it) and 'left' / 'right' (where the half height is
+    crossed, NaN if not)."""
+    out = dict(fwhm=np.nan, E_top=np.nan)
     E = np.asarray(E, dtype=float)
     I = np.asarray(I, dtype=float)
     segs = branch_segments(E, branch, lo, hi)
     idx = np.concatenate(segs) if segs else np.array([], dtype=int)
     if idx.size < 5:
-        return np.nan, np.nan
+        return out
     o = np.argsort(E[idx], kind='stable')
     Ew, Iw = E[idx][o], I[idx][o]
     ok = np.isfinite(Ew) & np.isfinite(Iw)
     Ew, Iw = Ew[ok], Iw[ok]
     if Ew.size < 5 or not Ew[-1] > Ew[0]:
-        return np.nan, np.nan
+        return out
     # A window that cuts through the peak would tilt the baseline and still
     # give a number. The peak counts as inside only if the current at both
     # window ends is below half of the peak height (measured from the lowest
@@ -780,13 +781,13 @@ def peak_fwhm(E, I, t_unused, branch, lo, hi, kind='anodic'):
     r = (Iw - np.min(Iw)) if kind == 'anodic' else (np.max(Iw) - Iw)
     r_top = np.max(r)
     if not r_top > 0 or r[0] > r_top / 2 or r[-1] > r_top / 2:
-        return np.nan, np.nan
+        return out
     base = Iw[0] + (Iw[-1] - Iw[0]) * (Ew - Ew[0]) / (Ew[-1] - Ew[0])
     h = (Iw - base) if kind == 'anodic' else (base - Iw)
     k = int(np.argmax(h))
     top = h[k]
     if not top > 0:
-        return np.nan, np.nan
+        return out
     half = top / 2.0
 
     def cross(rng):
@@ -800,9 +801,20 @@ def peak_fwhm(E, I, t_unused, branch, lo, hi, kind='anodic'):
 
     left = cross(range(k - 1, -1, -1))
     right = cross(range(k + 1, Ew.size))
-    if not (np.isfinite(left) and np.isfinite(right)):
-        return np.nan, float(Ew[k])
-    return float(right - left), float(Ew[k])
+    out.update(E=Ew, base=base, half=half, left=left, right=right, E_top=float(Ew[k]))
+    if np.isfinite(left) and np.isfinite(right):
+        out['fwhm'] = float(right - left)
+    return out
+
+
+def peak_fwhm(E, I, t_unused, branch, lo, hi, kind='anodic'):
+    """Full width at half maximum (V) of the peak on one branch inside
+    [lo, hi], after subtracting the straight line between the current at the
+    two window ends. Returns (fwhm, E of the peak top). NaN when the half
+    height is not reached on both sides inside the window (the peak is not
+    entirely inside it)."""
+    r = peak_fwhm_parts(E, I, branch, lo, hi, kind)
+    return r['fwhm'], r['E_top']
 
 
 def _peaks_columns(v, curve):

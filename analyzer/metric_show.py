@@ -16,8 +16,9 @@ import numpy as np
 
 import metric_families as mf
 
-# families that can be drawn (pilot: onset, peak integration, OER/UOR activity)
-SUPPORTED = ('onset', 'integration', 'activity')
+# families that can be drawn (the quality checks are not a quantity of the curve)
+SUPPORTED = ('peaks', 'charge', 'onset', 'fixedE', 'junction', 'capacitive', 'integration',
+             'activity')
 
 GREY = '#b8b8b8'
 LINE = '#1f5fa8'      # the branch the variant works on
@@ -31,6 +32,40 @@ COLORS = ['#c0392b', '#d35400', '#8e44ad', '#16a085', '#2c3e50', '#7f8c8d', '#b7
 
 # How each variant works, in a few lines (shown above the values).
 EXPLAIN = {
+    ('peaks', 'positions'):
+        "The anodic peak is the highest current of the rising branch inside the anodic window; "
+        "the cathodic peak the lowest current of the falling branch inside the cathodic window. "
+        "With 'Peak at the window edge: leave blank' on, a peak exactly at an edge is blank. "
+        "The windows are the peak windows of the form (empty: the main window's).",
+    ('peaks', 'ratio'):
+        "Ia / |Ic|: the anodic peak current over the size of the cathodic peak current, both "
+        "found in their windows (the peak windows, under Peak potentials).",
+    ('peaks', 'dEp'):
+        "dEp = Epa - Epc: the distance between the anodic and the cathodic peak potentials, "
+        "both found in their windows (the peak windows, under Peak potentials).",
+    ('peaks', 'Ehalf'):
+        "E1/2 = (Epa + Epc) / 2: halfway between the anodic and the cathodic peak potentials "
+        "(the peak windows, under Peak potentials).",
+    ('peaks', 'fwhm'):
+        "Width of each peak at half its height. A straight line joining the current at the two "
+        "ends of the window is subtracted; the width is measured where the curve is half way "
+        "between that line and the top. Blank when the peak is not entirely inside the window "
+        "(the current at a window end is above half the height).",
+    ('charge', 'net'):
+        "The current integrated over time over the whole cycle (right: the running sum); the "
+        "value is the sum at the end of the cycle, in mA*s.",
+    ('fixedE', 'targets'):
+        "At each set potential, the current of the rising and of the falling branch, "
+        "interpolated between the two nearest points, and their difference. Blank if the scan "
+        "does not reach that potential.",
+    ('junction', 'range'):
+        "Inside the search range, the potential where the rising and the falling branch meet "
+        "(their currents are equal), with the current of each branch there.",
+    ('capacitive', 'mean'):
+        "In a window below the redox peaks (no faradaic current), the mean current of the "
+        "rising and of the falling branch. Half their difference is the double-layer charging "
+        "current; divided by the scan rate it gives Cdl. Peak integration subtracts these means "
+        "as its baseline.",
     ('onset', 'percentile'):
         "Inside the onset window, on the rising branch, the current range is I_min ... I_max. "
         "For every percentile p the threshold is I_min + p% of that range; the onset is the "
@@ -462,7 +497,198 @@ def _activity(fig, ctx, v, curve, values):
     return lines
 
 
-_DRAW = {'onset': _onset, 'integration': _integration, 'activity': _activity}
+# ---------------------------------------------------------------- peaks
+
+def _peak_windows(ax, ctx):
+    a_lo, a_hi = ctx.an_window
+    c_lo, c_hi = ctx.cath_window
+    ax.axvspan(a_lo, a_hi, color='#f3c9c3', alpha=0.45, zorder=0, label='anodic window')
+    ax.axvspan(c_lo, c_hi, color='#b9cfee', alpha=0.45, zorder=0, label='cathodic window')
+
+
+def _peaks(fig, ctx, v, curve, values):
+    c = ctx.curve(curve)
+    ax = fig.add_subplot(1, 1, 1)
+    _full(ax, c, None)
+    _peak_windows(ax, ctx)
+    a_lo, a_hi = ctx.an_window
+    c_lo, c_hi = ctx.cath_window
+    Ea, Ia = mf.branch_window(c.E, c.I, a_lo, a_hi, 'forward')
+    Ec, Ic = mf.branch_window(c.E, c.I, c_lo, c_hi, 'backward')
+    ax.plot(Ea, Ia, color='#c0392b', lw=1.5)
+    ax.plot(Ec, Ic, color=LINE, lw=1.5)
+    aE, aI, cE, cI = ctx.peaks(curve)
+    lines = [f"Anodic window {a_lo:g}-{a_hi:g} V (rising branch), cathodic window "
+             f"{c_lo:g}-{c_hi:g} V (falling branch)."]
+    if np.isfinite(aE):
+        ax.plot([aE], [aI], 'o', color='#c0392b', ms=7, label=f'anodic {aE:.3f} V, {aI:.4g} mA')
+    else:
+        _blank(ax, '#c0392b', 'anodic peak')
+    if np.isfinite(cE):
+        ax.plot([cE], [cI], 'o', color=LINE, ms=7, label=f'cathodic {cE:.3f} V, {cI:.4g} mA')
+    else:
+        _blank(ax, LINE, 'cathodic peak')
+    both = np.isfinite(aE) and np.isfinite(cE)
+    if v.key == 'ratio' and both:
+        ax.axhline(aI, color='#c0392b', lw=0.8, ls='--')
+        ax.axhline(cI, color=LINE, lw=0.8, ls='--')
+        ax.plot([], [], ' ', label=f"Ia/|Ic| = {_fmt(values.get(f'I_ratio_{curve}'))}")
+    if v.key == 'dEp' and both:
+        y = 0.0
+        ax.annotate('', xy=(aE, y), xytext=(cE, y),
+                    arrowprops=dict(arrowstyle='<->', color=MARK, lw=1.4))
+        _mark_v(ax, aE, '#c0392b')
+        _mark_v(ax, cE, LINE)
+        ax.plot([], [], ' ', label=f"dEp = {_fmt(values.get(f'dEp_{curve}'), 'V')}")
+    if v.key == 'Ehalf' and both:
+        e = values.get(f'Ehalf_{curve}', np.nan)
+        _mark_v(ax, e, MARK, label=f'E1/2 = {_fmt(e, "V")}')
+    if v.key == 'fwhm':
+        for br, lo, hi, kind, col, name in (('fwd', a_lo, a_hi, 'anodic', '#c0392b', 'an'),
+                                             ('bwd', c_lo, c_hi, 'cathodic', LINE, 'cath')):
+            r = mf.peak_fwhm_parts(c.E, c.I, br, lo, hi, kind)
+            w = values.get(f'FWHM_{name}_{curve}', np.nan)
+            if 'E' in r:
+                ax.plot(r['E'], r['base'], color=BASE, lw=1.0)
+                sgn = 1 if kind == 'anodic' else -1
+                if np.isfinite(r['left']) and np.isfinite(r['right']):
+                    bl = np.interp([r['left'], r['right']], r['E'], r['base'])
+                    ax.plot([r['left'], r['right']], bl + sgn * r['half'], color=col, lw=2.0,
+                            label=f'FWHM {name} = {_fmt(w, "V")}')
+                else:
+                    _blank(ax, col, f'FWHM {name}', 'half height not reached on both sides')
+            else:
+                _blank(ax, col, f'FWHM {name}', 'the peak is not entirely inside the window')
+        ax.plot([], [], color=BASE, lw=1.0, label='baseline (window ends)')
+    if ctx.peak_edge_blank:
+        lines.append("A peak exactly at a window edge is left blank.")
+    ax.legend(fontsize=8, loc='upper left')
+    return lines
+
+
+# ---------------------------------------------------------------- charge
+
+def _charge(fig, ctx, v, curve, values):
+    c = ctx.curve(curve)
+    ax0, ax1 = fig.add_subplot(1, 2, 1), fig.add_subplot(1, 2, 2)
+    _full(ax0, c, 'Whole cycle')
+    Q = mf.integrate_Q(c.I, c.t)
+    tt = np.asarray(c.t, dtype=float) - float(c.t[0]) if len(c.t) else np.array([])
+    ax1.plot(tt, Q, color=LINE, lw=1.3, label='running sum of I dt')
+    q = values.get(f'Q_end_{curve}', np.nan)
+    if len(Q):
+        ax1.plot([tt[-1]], [Q[-1]], 'o', color=MARK, label=f'Q_end = {_fmt(q, "mA*s")}')
+    ax1.axhline(0, color='#888888', lw=0.5)
+    ax1.set_xlabel('time in the cycle (s)')
+    ax1.set_ylabel('charge (mA*s)')
+    ax1.set_title('Charge over the cycle', fontsize=9)
+    ax1.legend(fontsize=8, loc='upper left')
+    return [f"{len(Q)} points over {tt[-1]:.4g} s." if len(Q) else "No points."]
+
+
+# ---------------------------------------------------------------- fixed potentials
+
+def _fixedE(fig, ctx, v, curve, values):
+    c = ctx.curve(curve)
+    ax = fig.add_subplot(1, 1, 1)
+    _full(ax, c, None)
+    Ef, If = _branch(c, 'fwd')
+    Eb, Ib = _branch(c, 'bwd')
+    ax.plot(Ef, If, color='#c0392b', lw=1.2, label='rising branch')
+    ax.plot(Eb, Ib, color=LINE, lw=1.2, label='falling branch')
+    lines = []
+    for j, Et in enumerate(v.params['targets']):
+        k = mf._ekey(Et)
+        i_f = values.get(f'{curve}_I_fwd_{k}', np.nan)
+        i_b = values.get(f'{curve}_I_bwd_{k}', np.nan)
+        d = values.get(f'{curve}_I_for_back_{k}', np.nan)
+        col = COLORS[j % len(COLORS)]
+        ax.axvline(Et, color=col, lw=0.9, ls='--')
+        if np.isfinite(i_f):
+            ax.plot([Et], [i_f], 'o', color='#c0392b', ms=6)
+        if np.isfinite(i_b):
+            ax.plot([Et], [i_b], 's', color=LINE, ms=6)
+        ax.plot([], [], color=col, ls='--',
+                label=f'{Et:g} V: fwd {_fmt(i_f)}, bwd {_fmt(i_b)}, diff {_fmt(d)} mA')
+        if not np.isfinite(i_f) and not np.isfinite(i_b):
+            lines.append(f"{Et:g} V: blank, the scan reaches "
+                         f"{np.nanmin(c.E):.3f}-{np.nanmax(c.E):.3f} V.")
+    ax.legend(fontsize=8, loc='upper left')
+    return lines
+
+
+# ---------------------------------------------------------------- junction
+
+def _junction(fig, ctx, v, curve, values):
+    c = ctx.curve(curve)
+    lo, hi = v.params.get('range') or ctx.junction_range
+    ax0, ax1 = fig.add_subplot(1, 2, 1), fig.add_subplot(1, 2, 2)
+    _full(ax0, c, 'Whole cycle')
+    ax0.axvspan(lo, hi, color=WIN, zorder=0, label='search range')
+    pad = max(0.02, (hi - lo) * 0.5)
+    Ef, If = mf.branch_window(c.E, c.I, lo - pad, hi + pad, 'forward')
+    Eb, Ib = mf.branch_window(c.E, c.I, lo - pad, hi + pad, 'backward')
+    ax1.axvspan(lo, hi, color=WIN, zorder=0)
+    ax1.plot(Ef, If, color='#c0392b', lw=1.4, label='rising branch')
+    ax1.plot(Eb, Ib, color=LINE, lw=1.4, label='falling branch')
+    e = values.get(f'{curve}_junction_E', np.nan)
+    i_f = values.get(f'{curve}_junction_I_fwd', np.nan)
+    i_b = values.get(f'{curve}_junction_I_bwd', np.nan)
+    if np.isfinite(e):
+        ax1.plot([e], [i_f], 'o', color=MARK, ms=7, label=f'junction {e:.3f} V')
+        _mark_v(ax0, e, MARK)
+    else:
+        _blank(ax1, MARK, 'junction', 'the branches do not meet in the range')
+    ax1.set_xlabel('E (V vs RHE)')
+    ax1.set_ylabel('I (mA)')
+    ax1.set_title('Search range, detail', fontsize=9)
+    _ylim_around(ax1, np.concatenate([If, Ib]) if If.size + Ib.size else [0])
+    ax0.legend(fontsize=7, loc='upper left')
+    ax1.legend(fontsize=7, loc='upper left')
+    return [f"Search range {lo:g}-{hi:g} V; currents there: rising {_fmt(i_f, 'mA')}, "
+            f"falling {_fmt(i_b, 'mA')}."]
+
+
+# ---------------------------------------------------------------- capacitive
+
+def _capacitive(fig, ctx, v, curve, values):
+    c = ctx.curve(curve)
+    lo, hi = v.params.get('window') or ctx.cap_window
+    ax0, ax1 = fig.add_subplot(1, 2, 1), fig.add_subplot(1, 2, 2)
+    _full(ax0, c, 'Whole cycle')
+    ax0.axvspan(lo, hi, color='#e3f1e8', zorder=0, label='capacitive window')
+    pad = max(0.03, (hi - lo))
+    ax1.axvspan(lo, hi, color='#e3f1e8', zorder=0)
+    Ef, If = mf.branch_window(c.E, c.I, lo - pad, hi + pad, 'forward')
+    Eb, Ib = mf.branch_window(c.E, c.I, lo - pad, hi + pad, 'backward')
+    ax1.plot(Ef, If, color='#c0392b', lw=1.2, label='rising branch')
+    ax1.plot(Eb, Ib, color=LINE, lw=1.2, label='falling branch')
+    i_f = values.get(f'cap_Ifwd_{curve}', np.nan)
+    i_b = values.get(f'cap_Ibwd_{curve}', np.nan)
+    half = values.get(f'cap_Ihalf_{curve}', np.nan)
+    cdl = values.get(f'cap_Cdl_mF_{curve}', np.nan)
+    for y, col, name in ((i_f, '#c0392b', 'mean rising'), (i_b, LINE, 'mean falling')):
+        if np.isfinite(y):
+            ax1.plot([lo, hi], [y, y], color=col, lw=2.2, label=f'{name} {y:.4g} mA')
+    if np.isfinite(i_f) and np.isfinite(i_b):
+        xm = (lo + hi) / 2
+        ax1.annotate('', xy=(xm, i_f), xytext=(xm, i_b),
+                     arrowprops=dict(arrowstyle='<->', color=BASE, lw=1.2))
+        ax1.plot([], [], color=BASE, label=f'half difference {_fmt(half, "mA")}')
+    ax1.set_xlabel('E (V vs RHE)')
+    ax1.set_ylabel('I (mA)')
+    ax1.set_title('Capacitive window, detail', fontsize=9)
+    _ylim_around(ax1, np.concatenate([If, Ib]) if If.size + Ib.size else [0], pad=0.4)
+    ax0.legend(fontsize=7, loc='upper left')
+    ax1.legend(fontsize=7, loc='upper left')
+    sr = ctx.scan_rate()
+    return [f"Window {lo:g}-{hi:g} V. Scan rate {sr * 1000:.3g} mV/s; Cdl = half difference / "
+            f"scan rate = {_fmt(cdl, 'mF')}." if np.isfinite(sr) else "Scan rate unknown: no Cdl."]
+
+
+_DRAW = {'peaks': _peaks, 'charge': _charge, 'onset': _onset, 'fixedE': _fixedE,
+         'junction': _junction, 'capacitive': _capacitive, 'integration': _integration,
+         'activity': _activity}
 
 
 # ---------------------------------------------------------------- fit of a variant to an experiment
@@ -508,13 +734,26 @@ def _right_axis(col):
     """Columns drawn on the right axis of the trend plot: a different
     quantity from the variant's main one (a ratio, R^2, a potential next to
     a current)."""
-    return (col.startswith('QcQa_') or '_R2_' in col or col.startswith('act_E_top_')
-            or '_log_i0_' in col or ('_eta_' in col and col.startswith('act_tafel_')))
+    return (col.startswith(('QcQa_', 'act_E_top_', 'I_ratio_', 'cap_Cdl_')) or '_R2_' in col
+            or '_log_i0_' in col or ('_eta_' in col and col.startswith('act_tafel_'))
+            or '_junction_E' in col or col.startswith(('anodic_E_', 'cathodic_E_')))
 
 
 def _unit(col):
-    if col.startswith(('onset_', 'act_E_')):
+    if (col.startswith(('onset_', 'act_E_', 'anodic_E_', 'cathodic_E_', 'Ehalf_'))
+            or '_junction_E' in col):
         return 'V vs RHE'
+    if col.startswith(('dEp_', 'FWHM_')):
+        return 'V'
+    if col.startswith(('anodic_I_', 'cathodic_I_', 'cap_I')) or '_I_' in col[:10] \
+            or '_junction_I' in col:
+        return 'mA'
+    if col.startswith('Q_end_'):
+        return 'mA*s'
+    if col.startswith('cap_Cdl_'):
+        return 'mF'
+    if col.startswith('I_ratio_'):
+        return ''
     if col.startswith(('Qa_', 'Qc_')):
         return 'mA*s'
     if col.startswith('QcQa_') or '_R2_' in col:

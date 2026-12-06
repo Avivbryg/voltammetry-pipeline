@@ -3870,6 +3870,11 @@ class ShowWindow(tk.Toplevel):
     def __init__(self, metrics, fam, var):
         super().__init__(metrics)
         self.metrics, self.app, self.fam, self.var = metrics, metrics.app, fam, var
+        # the settings tuned: the variant's own, or for a variant without any
+        # (peak ratio, dEp, ...) those of the family's variant that has them
+        self.tvar = var if var.param_spec else next(
+            (x for x in fam.variants if x.param_spec), var)
+        self._drag = None
         self._gen = 0
         self.title(f"Show: {fam.label} > {var.label}")
         self.geometry("1600x940")
@@ -3917,8 +3922,12 @@ class ShowWindow(tk.Toplevel):
         body.add(right, stretch='never', minsize=320, width=480)
         self.fig = Figure(figsize=(11, 6), dpi=90)
         self.canvas = FigureCanvasTkAgg(self.fig, left)
-        NavigationToolbar2Tk(self.canvas, left).update()
+        self.toolbar = NavigationToolbar2Tk(self.canvas, left)
+        self.toolbar.update()
         self.canvas.get_tk_widget().pack(fill='both', expand=True)
+        self.canvas.mpl_connect('button_press_event', self._drag_press)
+        self.canvas.mpl_connect('motion_notify_event', self._drag_motion)
+        self.canvas.mpl_connect('button_release_event', self._drag_release)
 
         # right, top: the experiments, worst fit first
         tk.Label(right, text="Experiments, worst fit first (Ctrl / Shift to select several)",
@@ -4016,7 +4025,7 @@ class ShowWindow(tk.Toplevel):
         (editing here edits the form; the program changes only with Apply
         there). Ranges get buttons to shift (< >) and narrow / widen (- +)
         the window. The drawing is redone shortly after a change."""
-        spec = self.var.param_spec
+        spec = self.tvar.param_spec
         self._tune_traces = []
         self._tune_widgets = {}
         self._auto_job = None
@@ -4029,6 +4038,13 @@ class ShowWindow(tk.Toplevel):
         if not spec:
             tk.Label(box, text="This variant has no settings.", fg=MetricsDialog.GREY).pack(anchor='w')
             return
+        if self.tvar is not self.var:
+            tk.Label(box, text=f"The settings of '{self.tvar.label}', which this variant uses too.",
+                     fg=MetricsDialog.GREY).pack(anchor='w')
+        if self._drag_spec():
+            tk.Label(box, text="On the plot: drag a window edge, or a potential / current line of "
+                               "these settings, to change it (not while zoom or pan is on).",
+                     fg=MetricsDialog.GREY).pack(anchor='w')
         top = tk.Frame(box); top.pack(fill='x')
         self.auto_var = tk.BooleanVar(value=True)
         tk.Checkbutton(top, text="redraw as I type", variable=self.auto_var).pack(side='left')
@@ -4070,7 +4086,7 @@ class ShowWindow(tk.Toplevel):
                                                              lambda *_: self._tune_changed())))
 
     def _pvar(self, group, name):
-        return self.metrics.pvars[group][(self.fam.key, self.var.key, name)]
+        return self.metrics.pvars[group][(self.fam.key, self.tvar.key, name)]
 
     def _set_tune_group(self, g):
         """Edit the OER or the UOR values in the Tune panel."""
@@ -4095,7 +4111,7 @@ class ShowWindow(tk.Toplevel):
     def _effective_range(self, name):
         """The range a field stands for: its own value, or for an empty
         field the window the analysis uses instead."""
-        sp = self.var.param_spec[name]
+        sp = self.tvar.param_spec[name]
         text = self._pvar(self.tune_group, name).get()
         try:
             val = mf.parse_param(sp, text)
@@ -4120,8 +4136,141 @@ class ShowWindow(tk.Toplevel):
         lo, hi = lo + d_lo * step, hi + d_hi * step
         if hi - lo < step:
             return
-        sp = self.var.param_spec[name]
+        sp = self.tvar.param_spec[name]
         self._pvar(self.tune_group, name).set(mf.format_param(sp, [round(lo, 4), round(hi, 4)]))
+
+    # ---------- dragging settings on the plot ----------
+    DRAG_PX = 7          # how close (pixels) to a line a click picks it
+
+    def _drag_spec(self):
+        """{name: 'E' or 'I'}: the settings that are a potential (V) or a
+        current (mA) and so a line on the plot."""
+        out = {}
+        for name, sp in self.tvar.param_spec.items():
+            if sp.kind in ('range', 'range_auto'):
+                out[name] = 'E'
+            elif sp.kind in ('numbers', 'number') and '(V' in sp.label:
+                out[name] = 'E'
+            elif sp.kind in ('numbers', 'number') and '(mA)' in sp.label:
+                out[name] = 'I'
+        return out
+
+    def _drag_handles(self):
+        """[(name, index, 'E' / 'I', value)] of the settings as set now."""
+        out = []
+        for name, unit in self._drag_spec().items():
+            sp = self.tvar.param_spec[name]
+            try:
+                if sp.kind in ('range', 'range_auto'):
+                    vals = self._effective_range(name)
+                else:
+                    v = mf.parse_param(sp, self._pvar(self.tune_group, name).get())
+                    vals = v if isinstance(v, list) else [v]
+            except (ValueError, KeyError, TypeError):
+                continue
+            out += [(name, i, unit, float(x)) for i, x in enumerate(vals)]
+        return out
+
+    def _drag_axes(self, unit):
+        """(axes, 'v' or 'h') where a setting of this unit is a line: a
+        potential on an E axis (vertical line, or horizontal on the Tafel
+        plot), a current on an I axis."""
+        for ax in self.fig.axes:
+            xl, yl = ax.get_xlabel(), ax.get_ylabel()
+            if unit == 'E' and xl.startswith('E ('):
+                yield ax, 'v'
+            elif unit == 'E' and yl.startswith('E ('):
+                yield ax, 'h'
+            elif unit == 'I' and yl.startswith('I ('):
+                yield ax, 'h'
+
+    def _drag_hit(self, ev):
+        best = None
+        for name, i, unit, val in self._drag_handles():
+            for ax, orient in self._drag_axes(unit):
+                if not ax.bbox.contains(ev.x, ev.y):
+                    continue
+                lo, hi = sorted(ax.get_xlim() if orient == 'v' else ax.get_ylim())
+                if not lo <= val <= hi:
+                    continue
+                with np.errstate(all='ignore'):
+                    pt = ax.transData.transform((val, ax.get_ylim()[0]) if orient == 'v'
+                                                else (ax.get_xlim()[0], val))
+                d = abs((pt[0] - ev.x) if orient == 'v' else (pt[1] - ev.y))
+                if np.isfinite(d) and d <= self.DRAG_PX and (best is None or d < best[0]):
+                    best = (d, dict(name=name, i=i, unit=unit, val=val, ax=ax, orient=orient))
+        return best[1] if best else None
+
+    def _drag_value(self, ev, d=None):
+        d = d or self._drag
+        with np.errstate(all='ignore'):
+            x, y = d['ax'].transData.inverted().transform((ev.x, ev.y))
+        return float(x if d['orient'] == 'v' else y)
+
+    def _drag_press(self, ev):
+        if ev.button != 1 or self.toolbar.mode or ev.x is None:
+            return
+        hit = self._drag_hit(ev)
+        if not hit:
+            return
+        ax = hit['ax']
+        hit['line'] = (ax.axvline if hit['orient'] == 'v' else ax.axhline)(
+            hit['val'], color='#ff7f0e', lw=2.0, alpha=0.9)
+        self._drag = hit
+        self.canvas.draw_idle()
+
+    def _drag_motion(self, ev):
+        if ev.x is None:
+            return
+        if self._drag is None:
+            if self.toolbar.mode:
+                return
+            hit = self._drag_hit(ev)
+            cur = ('' if not hit else 'sb_h_double_arrow' if hit['orient'] == 'v'
+                   else 'sb_v_double_arrow')
+            w = self.canvas.get_tk_widget()
+            if w.cget('cursor') != cur:
+                w.config(cursor=cur)
+            return
+        v = self._drag_value(ev)
+        if not np.isfinite(v):
+            return
+        line = self._drag['line']
+        (line.set_xdata if self._drag['orient'] == 'v' else line.set_ydata)([v, v])
+        unit = 'V' if self._drag['unit'] == 'E' else 'mA'
+        self.status.config(text=f"{self.tvar.param_spec[self._drag['name']].label}: {v:.4g} {unit}")
+        self.canvas.draw_idle()
+
+    def _drag_release(self, ev):
+        d, self._drag = self._drag, None
+        if d is None:
+            return
+        v = self._drag_value(ev, d) if ev.x is not None else d['val']
+        name, i = d['name'], d['i']
+        sp = self.tvar.param_spec[name]
+        if not np.isfinite(v) or v == d['val']:
+            self.redraw()
+            return
+        v = round(v, 3) if d['unit'] == 'E' else float(f"{v:.3g}")
+        if sp.kind in ('range', 'range_auto'):
+            vals = list(self._effective_range(name))
+            vals[i] = v
+            if not vals[0] < vals[1]:
+                self.redraw()          # an edge dragged past the other: no change
+                return
+        elif sp.kind == 'numbers':
+            vals = list(mf.parse_param(sp, self._pvar(self.tune_group, name).get()))
+            vals[i] = v
+        else:
+            vals = v
+        if self._auto_job is not None:
+            self.after_cancel(self._auto_job)
+            self._auto_job = None
+        self._pvar(self.tune_group, name).set(mf.format_param(sp, vals))
+        if self._auto_job is not None:    # the trace started a delayed redraw: now instead
+            self.after_cancel(self._auto_job)
+            self._auto_job = None
+        self.redraw()
 
     def _tune_changed(self):
         if not getattr(self, 'auto_var', None) or not self.auto_var.get():
