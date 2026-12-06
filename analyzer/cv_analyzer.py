@@ -3933,10 +3933,14 @@ class ShowWindow(tk.Toplevel):
                            command=lambda: self._set_view_group(self.view_var.get())
                            ).pack(side='left', padx=(4, 0))
         tk.Label(vf, text="   Cycles:").pack(side='left')
-        self.ncyc_var = tk.StringVar(value=self.ALL_CYCLES)
-        self.ncyc_box = ttk.Combobox(vf, textvariable=self.ncyc_var, state='readonly', width=18)
-        self.ncyc_box.pack(side='left', padx=(4, 0))
-        self.ncyc_box.bind('<<ComboboxSelected>>', lambda e: self._view_changed())
+        # several numbers of cycles can be ticked; none ticked = any number
+        self._ncyc_pick = set()
+        self._ncyc_vars = {}
+        self.ncyc_btn = tk.Menubutton(vf, text=self.ALL_CYCLES, relief='raised', width=24,
+                                      anchor='w', indicatoron=True)
+        self.ncyc_menu = tk.Menu(self.ncyc_btn, tearoff=False)
+        self.ncyc_btn.config(menu=self.ncyc_menu)
+        self.ncyc_btn.pack(side='left', padx=(4, 0))
         # the Metrics tab and the experiments shown go together
         self._group_trace = metrics.group_var.trace_add(
             'write', lambda *_: self.after_idle(self._set_view_group, metrics.group_var.get()))
@@ -4252,9 +4256,19 @@ class ShowWindow(tk.Toplevel):
         return self._state['sel'] if self._state else self.metrics._read()[0]
 
     def _cycle_filter(self):
-        """The number of cycles chosen, or None (any)."""
-        head = self.ncyc_var.get().split(' ')[0]
-        return int(head) if head.isdigit() else None
+        """The numbers of cycles ticked (a set), or None (any number)."""
+        return set(self._ncyc_pick) or None
+
+    def set_cycle_filter(self, numbers):
+        """Tick these numbers of cycles (empty = any number) and list again."""
+        self._ncyc_pick = {int(n) for n in numbers}
+        self._update_cycle_choices()
+        self._view_changed()
+
+    def _toggle_cycles(self, n):
+        pick = set(self._ncyc_pick)
+        pick.symmetric_difference_update({n})
+        self.set_cycle_filter(pick)
 
     def _in_view(self, sel=None):
         """The experiments listed: those of the group shown (the Metrics tab)
@@ -4263,7 +4277,7 @@ class ShowWindow(tk.Toplevel):
         sel = sel or self._sel_now()
         n = self._cycle_filter()
         return [p for p in self.files if mf.group_of(p, sel) == self.view_group
-                and (n is None or self._ncyc.get(p) == n)]
+                and (n is None or self._ncyc.get(p) in n)]
 
     def _update_cycle_choices(self):
         """The cycle numbers of the group's experiments, with how many have each."""
@@ -4271,15 +4285,25 @@ class ShowWindow(tk.Toplevel):
         mine = [p for p in self.files if mf.group_of(p, sel) == self.view_group]
         counts = collections.Counter(self._ncyc[p] for p in mine if p in self._ncyc)
         unknown = len(mine) - sum(counts.values())
-        values = [f"{self.ALL_CYCLES} ({len(mine)})"] + [
-            f"{k} cycles ({counts[k]})" for k in sorted(counts)]
-        if unknown:
-            values[0] = f"{self.ALL_CYCLES} ({len(mine)}; {unknown} not read yet)"
-        self.ncyc_box.config(values=values)
-        n = self._cycle_filter()
-        now = next((v for v in values[1:] if n is not None and v.split(' ')[0] == str(n)),
-                   None)
-        self.ncyc_var.set(now or values[0])
+        self._ncyc_pick &= set(counts)          # numbers no experiment of the group has
+        m = self.ncyc_menu
+        m.delete(0, 'end')
+        m.add_command(label=f"{self.ALL_CYCLES} ({len(mine)}"
+                            + (f"; {unknown} not read yet)" if unknown else ")"),
+                      command=lambda: self.set_cycle_filter(()))
+        if counts:
+            m.add_separator()
+        self._ncyc_vars = {}
+        for k in sorted(counts):
+            bv = self._ncyc_vars[k] = tk.BooleanVar(value=k in self._ncyc_pick)
+            m.add_checkbutton(label=f"{k} cycles ({counts[k]})", variable=bv,
+                              command=lambda k=k: self._toggle_cycles(k))
+        if self._ncyc_pick:
+            ks = sorted(self._ncyc_pick)
+            n = sum(counts[k] for k in ks)
+            self.ncyc_btn.config(text=f"{', '.join(map(str, ks))} cycles ({n})")
+        else:
+            self.ncyc_btn.config(text=f"{self.ALL_CYCLES} ({len(mine)})")
 
     def _set_view_group(self, g):
         """List the experiments of group g, and show its tab in Metrics."""
@@ -4318,7 +4342,7 @@ class ShowWindow(tk.Toplevel):
         other = [g for g in mf.GROUPS if g != self.view_group
                  and any(mf.group_of(p, self._sel_now()) == g for p in self.files)]
         self._message(f"No {self.view_group} experiments " +
-                      ("with this number of cycles." if self._cycle_filter() is not None else
+                      ("with these numbers of cycles." if self._cycle_filter() is not None else
                        "here" + (f" (only {other[0]}: choose {other[0]} above)." if other
                                  else ".")), bad=True)
         self._plan()
