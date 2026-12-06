@@ -176,6 +176,8 @@ python explorer/cv_metrics_explorer.py
 
 Click **Load a folder…** and choose the folder of CSV files exported by CV Analyzer (by default `~/CV_Analyzer_exports`). The last folder is loaded again on the next start.
 
+From CV Analyzer, **Open in CV Explorer** (in the analysis tab, next to Export) starts the Explorer on the export folder, and the same button in the Batch dialog starts it on the results folder; CV Analyzer stays open. From the command line, files and folders can be given directly: `python explorer/cv_metrics_explorer.py "path/to/results"` (or `_batch/all_cycles.csv`).
+
 To try it on synthetic data: run `sample_data/make_demo_dataset.py`, open `sample_data/demo_large/` in CV Analyzer, analyze and export each file, then load the export folder in CV Explorer. In the demo, `cathodic_E_raw` and `raw_I_bwd_1p45` under *Experiments vs Cycles* show the two built-in trends.
 
 Favorites and the last folder are saved next to the script (`cv_explorer_favorites.json`, `cv_explorer_config.json`).

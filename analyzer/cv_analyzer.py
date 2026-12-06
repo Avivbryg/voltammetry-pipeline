@@ -3897,6 +3897,27 @@ class TestSampleDialog(tk.Toplevel):
         super().destroy()
 
 
+EXPLORER_SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               'explorer', 'cv_metrics_explorer.py')
+
+
+def launch_explorer(paths=(), parent=None):
+    """Open CV Explorer (stage 2) in its own process, loading `paths` (CSV
+    files or folders); without paths it loads its last folder. CV Analyzer
+    keeps running. Returns True if it started."""
+    if not os.path.isfile(EXPLORER_SCRIPT):
+        messagebox.showerror("CV Explorer", f"CV Explorer was not found:\n{EXPLORER_SCRIPT}",
+                             parent=parent)
+        return False
+    try:
+        subprocess.Popen([sys.executable, EXPLORER_SCRIPT] + [os.path.abspath(p) for p in paths],
+                         cwd=os.path.dirname(EXPLORER_SCRIPT))
+    except Exception as e:
+        messagebox.showerror("CV Explorer", f"Could not start CV Explorer:\n{e}", parent=parent)
+        return False
+    return True
+
+
 class BatchDialog(tk.Toplevel):
     """Analyze a whole folder with the current Metrics selection and the main
     window's settings (pH, reference, windows, smoothing), in parallel, with
@@ -3967,6 +3988,7 @@ class BatchDialog(tk.Toplevel):
         self.btn_stop = tk.Button(bar, text="Stop", command=self._stop, state='disabled')
         self.btn_stop.pack(side='left', padx=(6, 0))
         tk.Button(bar, text="Open results folder", command=self._open_out).pack(side='left', padx=(12, 0))
+        tk.Button(bar, text="Open in CV Explorer", command=self._open_explorer).pack(side='left', padx=(6, 0))
         tk.Button(bar, text="Close", command=self.destroy).pack(side='right')
         self.progress = ttk.Progressbar(self, mode='determinate')
         self.progress.pack(fill='x', padx=10)
@@ -3988,6 +4010,18 @@ class BatchDialog(tk.Toplevel):
     def _open_out(self):
         if os.path.isdir(self.out.get()):
             os.startfile(self.out.get())
+
+    def _open_explorer(self):
+        """The results folder in CV Explorer: one experiment per CSV, with its
+        settings record (the Explorer loads only the top level, so _batch and
+        _previous stay out)."""
+        out = self.out.get().strip()
+        if not (os.path.isdir(out) and any(fn.lower().endswith('.csv') for fn in os.listdir(out))):
+            messagebox.showinfo("CV Explorer", "No results in the results folder yet: Run first.",
+                                parent=self)
+            return
+        if launch_explorer([out], parent=self):
+            self.status.config(text="CV Explorer is opening with " + out, fg='#0a4d8c')
 
     def _start(self, check=False):
         src, out = self.src.get().strip(), self.out.get().strip()
@@ -6192,6 +6226,8 @@ class CVApp:
         self.btn_run_analysis.pack(side='left')
         self.btn_export = tk.Button(ctrl, text="Export Analysis CSV", command=self.export_analysis_csv)
         self.btn_export.pack(side='left', padx=(6,0))
+        self.btn_explorer = tk.Button(ctrl, text="Open in CV Explorer", command=self.open_in_explorer)
+        self.btn_explorer.pack(side='left', padx=(6,0))
         # Second row: Metrics… (which families / variants are computed and
         # exported), "i" (what every column means) and the current preset.
         # Own row because the analysis pane is often narrow, and a button
@@ -7185,6 +7221,13 @@ class CVApp:
 
 
 
+    def open_in_explorer(self):
+        """CV Explorer with the exports: the folder of the last export of this
+        session, else the export folder, else the Explorer's own last folder."""
+        last = getattr(self, '_last_export', None)
+        folder = os.path.dirname(last) if last else EXPORT_FOLDER
+        launch_explorer([folder] if os.path.isdir(folder) else [], parent=self.root)
+
     def export_analysis_csv(self):
         if not self.analysis_rows:
             messagebox.showwarning("Export", "Run Analysis first.")
@@ -7231,7 +7274,9 @@ class CVApp:
             messagebox.showerror("Export", f"Could not write the file:\n{err}")
             return
 
-        messagebox.showinfo("Export", f"Saved:\n{fn}")
+        self._last_export = fn
+        messagebox.showinfo("Export", f"Saved:\n{fn}\n\n'Open in CV Explorer' shows it with "
+                                      f"the other exports.")
 
     def _write_analysis_csv(self, fn):
         """Write the current analysis_rows to `fn`. Returns (ok, error)."""
