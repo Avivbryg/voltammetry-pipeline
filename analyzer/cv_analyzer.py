@@ -3777,8 +3777,9 @@ class ShowWindow(tk.Toplevel):
     def __init__(self, metrics, fam, var):
         super().__init__(metrics)
         self.metrics, self.app, self.fam, self.var = metrics, metrics.app, fam, var
+        self._gen = 0
         self.title(f"Show: {fam.label} > {var.label}")
-        self.geometry("1600x880")
+        self.geometry("1600x940")
         self.transient(metrics)
         sample = getattr(self.app, '_test_sample', None)
         self.sample = sample
@@ -3808,7 +3809,9 @@ class ShowWindow(tk.Toplevel):
         self.status = tk.Label(bar, text="", fg=MetricsDialog.GREY)
         self.status.pack(side='right')
 
-        self.txt = tk.Text(self, height=8, wrap='word', font=('TkDefaultFont', 9), padx=8, pady=6,
+        self._build_tune()
+
+        self.txt = tk.Text(self, height=7, wrap='word', font=('TkDefaultFont', 9), padx=8, pady=6,
                            relief='flat', bg='#fbfbfb')
         self.txt.pack(side='bottom', fill='x', padx=8, pady=(0, 8))
         self.txt.tag_configure('bold', font=('TkDefaultFont', 9, 'bold'))
@@ -3877,6 +3880,121 @@ class ShowWindow(tk.Toplevel):
                           "load a test sample (Test sample… in the Metrics panel).", bad=True)
             return
         self.tree.selection_set(self.files[0])   # -> _selection_changed -> redraw
+
+    # ---------- tuning: the variant's settings, linked to the Metrics form ----------
+    STEPS_MV = ('5', '10', '20', '50')
+    AUTO_DELAY_MS = 700
+
+    def _build_tune(self):
+        """The variant's settings, on the same variables as the Metrics form
+        (editing here edits the form; the program changes only with Apply
+        there). Ranges get buttons to shift (< >) and narrow / widen (- +)
+        the window. The drawing is redone shortly after a change."""
+        spec = self.var.param_spec
+        self._tune_traces = []
+        self._auto_job = None
+        self._tune_start = {name: self.metrics.params[(self.fam.key, self.var.key, name)].get()
+                            for name in spec}
+        box = tk.LabelFrame(self, text="Tune (edits the Metrics form; Apply there to use it in "
+                                       "the analysis)", padx=6, pady=2)
+        box.pack(fill='x', padx=8, pady=(0, 4))
+        if not spec:
+            tk.Label(box, text="This variant has no settings.", fg=MetricsDialog.GREY).pack(anchor='w')
+            return
+        top = tk.Frame(box); top.pack(fill='x')
+        self.auto_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(top, text="redraw as I type", variable=self.auto_var).pack(side='left')
+        tk.Label(top, text="   step for the window buttons (mV):").pack(side='left')
+        self.step_var = tk.StringVar(value='10')
+        ttk.Combobox(top, textvariable=self.step_var, values=self.STEPS_MV, width=4,
+                     state='readonly').pack(side='left', padx=(4, 0))
+        tk.Button(top, text="Undo changes", command=self._tune_undo).pack(side='right')
+        for name, sp in spec.items():
+            sv = self.metrics.params[(self.fam.key, self.var.key, name)]
+            row = tk.Frame(box); row.pack(fill='x', pady=1)
+            tk.Label(row, text=sp.label + ":", width=34, anchor='w').pack(side='left')
+            if sp.kind == 'bool':
+                tk.Checkbutton(row, variable=sv, onvalue='yes', offvalue='no').pack(side='left')
+            elif sp.kind == 'choice':
+                ttk.Combobox(row, textvariable=sv, values=list(sp.options), state='readonly',
+                             width=12).pack(side='left')
+            else:
+                tk.Entry(row, textvariable=sv, width=30 if sp.kind == 'numbers' else 14).pack(side='left')
+            if sp.kind in ('range', 'range_auto'):
+                for txt, lo, hi, tip in (('<', -1, -1, 'shift down'), ('>', 1, 1, 'shift up'),
+                                         ('-', 1, -1, 'narrow'), ('+', -1, 1, 'widen')):
+                    tk.Button(row, text=txt, width=2, padx=0, pady=0,
+                              command=lambda n=name, a=lo, b=hi: self._nudge(n, a, b)
+                              ).pack(side='left', padx=(4 if txt == '<' else 0, 0))
+                if sp.kind == 'range_auto':
+                    tk.Label(row, text=" (empty = " + self._auto_source(name) + ")",
+                             fg=MetricsDialog.GREY, font=('TkDefaultFont', 8)).pack(side='left')
+            self._tune_traces.append((sv, sv.trace_add('write', lambda *_: self._tune_changed())))
+
+    def _auto_source(self, name):
+        if name == 'cap_window':
+            return 'the Capacitive current window'
+        if name == 'cath_window':
+            return 'the cathodic window of the main window'
+        return 'the anodic window of the main window'
+
+    def _effective_range(self, name):
+        """The range a field stands for: its own value, or for an empty
+        field the window the analysis uses instead."""
+        sp = self.var.param_spec[name]
+        text = self.metrics.params[(self.fam.key, self.var.key, name)].get()
+        try:
+            val = mf.parse_param(sp, text)
+        except ValueError:
+            val = None
+        if val:
+            return [float(val[0]), float(val[1])]
+        st = self.metrics._test_settings()
+        if name == 'cap_window':
+            sel, _ = self.metrics._read()
+            return list(sel['families']['capacitive']['variants']['mean']['params']['window'])
+        if name == 'cath_window':
+            return list(st['cathodic_window_V'])
+        return list(st['anodic_window_V'])
+
+    def _nudge(self, name, d_lo, d_hi):
+        """Shift (d_lo = d_hi) or narrow / widen (opposite signs) a range by
+        the chosen step; a range never closes up."""
+        step = float(self.step_var.get()) / 1000.0
+        lo, hi = self._effective_range(name)
+        lo, hi = lo + d_lo * step, hi + d_hi * step
+        if hi - lo < step:
+            return
+        sp = self.var.param_spec[name]
+        self.metrics.params[(self.fam.key, self.var.key, name)].set(
+            mf.format_param(sp, [round(lo, 4), round(hi, 4)]))
+
+    def _tune_changed(self):
+        if not getattr(self, 'auto_var', None) or not self.auto_var.get():
+            return
+        if self._auto_job is not None:
+            self.after_cancel(self._auto_job)
+        self._auto_job = self.after(self.AUTO_DELAY_MS, self._auto_redraw)
+
+    def _auto_redraw(self):
+        self._auto_job = None
+        if self.winfo_exists() and self.draw_path:
+            self.redraw()
+
+    def _tune_undo(self):
+        for name, text in self._tune_start.items():
+            self.metrics.params[(self.fam.key, self.var.key, name)].set(text)
+
+    def destroy(self):
+        for sv, tid in getattr(self, '_tune_traces', []):
+            try:
+                sv.trace_remove('write', tid)
+            except Exception:
+                pass
+        if getattr(self, '_auto_job', None) is not None:
+            self.after_cancel(self._auto_job)
+        self._gen += 1                 # stops the background work
+        super().destroy()
 
     # ---------- data ----------
     def _message(self, text, bad=False):
