@@ -55,6 +55,8 @@ pip install -r requirements.txt
 python analyzer/cv_analyzer.py
 ```
 
+**Windows, without touching the computer's Python:** double-click `setup_env.bat` once. It creates the program's own environment in `.venv` (inside this folder) and installs the packages there. After that, start the programs with `CV Analyzer.bat` and `CV Explorer.bat` (a CSV file or folder dropped on `CV Explorer.bat` is loaded at start). To remove the environment, delete `.venv`.
+
 On first launch the tutorial starts by itself. To try the program on the included data instead, click **Open Folder** and choose `sample_data/`.
 
 > **Linux:** Tkinter may need to be installed separately, for example `sudo apt install python3-tk`.
