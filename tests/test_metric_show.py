@@ -61,6 +61,35 @@ def test_every_variant_draws_the_exported_values():
     assert n >= 12
 
 
+def test_new_settings_draw_the_exported_values():
+    """Tangent through several points, Tafel with overpotential columns."""
+    _, _, E, I, t, cyc, meta = cv_core.read_mpt(SAMPLE)
+    settings = cv_core.default_settings()
+    sm = cv_core.derivative_smoother(settings)
+    c = sorted(set(int(x) for x in cyc))[1]
+    m = cyc == c
+    for fk, vk, params in (('onset', 'tangent', {'fit_points': 7}),
+                           ('activity', 'tafel', {'overpotential': True,
+                                                  'eta_currents_mA': [0.01, 0.1],
+                                                  'window': [1.50, 1.60],
+                                                  'branch': 'forward'})):
+        sel = _only(fk, vk)
+        sel['families'][fk]['variants'][vk]['params'].update(params)
+        fam = mf.build_families(sel)[0]
+        v = fam.variants[0]
+        ctx = cv_core.cycle_context(E[m], I[m], t[m], meta.get('ocv', False), 'x', c, settings,
+                                    sel, smoother=sm)
+        _, lines, shown = ms.draw(Figure(), ctx, fam, v, 'raw')
+        ctx2 = cv_core.cycle_context(E[m], I[m], t[m], meta.get('ocv', False), 'x', c, settings,
+                                     sel, smoother=sm)
+        row = mf.analyze_cycle(ctx2, [fam])
+        assert set(fam.columns(v, 'raw')) <= set(shown)
+        for col, x in shown.items():
+            assert (np.isnan(x) and np.isnan(row[col])) or x == row[col], col
+        if vk == 'tafel':
+            assert any('E_eq' in ln for ln in lines)
+
+
 def test_missing_curve_is_explained_not_drawn():
     _, _, E, I, t, cyc, meta = cv_core.read_mpt(SAMPLE)
     c = sorted(set(int(x) for x in cyc))[0]

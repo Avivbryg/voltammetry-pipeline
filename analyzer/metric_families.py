@@ -459,11 +459,49 @@ def onset_above_baseline(E, I, lo, hi, baseline, n_sigmas, min_run=1):
     return out
 
 
-def onset_tangent(E, I, lo, hi, baseline, smooth=None):
+def steepest_line(Ew, Iw, n=1):
+    """The steepest stretch of a rising branch (E sorted): (slope in mA/V,
+    E, I of a point on the line, (E first, E last) of the stretch).
+
+    n = 1: the derivative at a single point (dI/dE, central differences), the
+    line through that point. n > 1: a straight line fitted by least squares
+    to every run of n neighbouring points; the steepest one, through the
+    mean of its points. A longer run is less sensitive to noise. NaNs when
+    there are fewer points than n (or than 5)."""
+    Ew = np.asarray(Ew, dtype=float)
+    Iw = np.asarray(Iw, dtype=float)
+    nan = (np.nan, np.nan, np.nan, (np.nan, np.nan))
+    n = max(1, int(n or 1))
+    if Ew.size < max(5, n):
+        return nan
+    if n == 1:
+        d1 = safe_gradient(Iw, Ew)
+        if not np.any(np.isfinite(d1)):
+            return nan
+        k = int(np.nanargmax(d1))
+        return float(d1[k]), float(Ew[k]), float(Iw[k]), (float(Ew[k]), float(Ew[k]))
+    x = Ew - np.mean(Ew)                       # centred, for precision
+    w = np.ones(n)
+    sx = np.convolve(x, w, 'valid')
+    sy = np.convolve(Iw, w, 'valid')
+    sxx = np.convolve(x * x, w, 'valid')
+    sxy = np.convolve(x * Iw, w, 'valid')
+    den = n * sxx - sx * sx
+    with np.errstate(invalid='ignore', divide='ignore'):
+        slope = np.where(den > 0, (n * sxy - sx * sy) / den, np.nan)
+    if not np.any(np.isfinite(slope)):
+        return nan
+    k = int(np.nanargmax(slope))
+    return (float(slope[k]), float(sx[k] / n + np.mean(Ew)), float(sy[k] / n),
+            (float(Ew[k]), float(Ew[k + n - 1])))
+
+
+def onset_tangent(E, I, lo, hi, baseline, smooth=None, fit_points=1):
     """Intersection of the baseline line with the tangent at the steepest
-    point (max dI/dE) of the forward sweep inside [lo, hi]. NaN when the
-    tangent is not steeper than the baseline, or the intersection is not
-    below the steepest point."""
+    point (max dI/dE) of the forward sweep inside [lo, hi]; with fit_points
+    > 1 the steepest straight line through that many neighbouring points
+    (steepest_line). NaN when the tangent is not steeper than the baseline,
+    or the intersection is not below the steepest point."""
     a, b, _, _ = baseline
     if not (np.isfinite(a) and np.isfinite(b)):
         return np.nan
@@ -471,12 +509,8 @@ def onset_tangent(E, I, lo, hi, baseline, smooth=None):
     if Ew.size < 5:
         return np.nan
     Is = smooth(Iw) if smooth is not None else Iw
-    d1 = safe_gradient(Is, Ew)
-    if not np.any(np.isfinite(d1)):
-        return np.nan
-    k = int(np.nanargmax(d1))
-    s, Es, Ys = float(d1[k]), float(Ew[k]), float(Is[k])
-    if not s > a:
+    s, Es, Ys, _ = steepest_line(Ew, Is, fit_points)
+    if not np.isfinite(s) or not s > a:
         return np.nan
     Ex = (Ys - s * Es - b) / (a - s)
     return float(Ex) if np.isfinite(Ex) and Ex <= Es else np.nan
@@ -955,7 +989,8 @@ def _onset_compute(ctx, v, curve):
     if v.key == 'tangent':
         base = _baseline(ctx, curve, v.params['baseline_window'])
         return {f'onset_tangent_{curve}':
-                onset_tangent(c.E, c.I, lo, hi, base, smooth=ctx.smooth_derivatives)}
+                onset_tangent(c.E, c.I, lo, hi, base, smooth=ctx.smooth_derivatives,
+                              fit_points=v.params.get('fit_points') or 1)}
     if v.key == 'dmax':
         e1, e2 = onset_derivative_max(c.E, c.I, lo, hi, smooth=ctx.smooth_derivatives)
         return {f'onset_dImax_{curve}': e1, f'onset_d2Imax_{curve}': e2}
@@ -1007,9 +1042,15 @@ ONSET = MetricFamily(
                     'min_run': _MIN_RUN_SPEC,
                     'window': _WINDOW_SPEC}),
         Variant('tangent', 'Tangent intersection', default_on=False,
-                params={'baseline_window': list(BASELINE_WINDOW), 'window': None},
+                params={'baseline_window': list(BASELINE_WINDOW), 'window': None,
+                        'fit_points': 1},
                 param_spec={
                     'baseline_window': _BASELINE_SPEC,
+                    'fit_points': ParamSpec(
+                        'Points for the steepest slope', 'int',
+                        help='1: the tangent at the single steepest point (dI/dE). More: a '
+                             'straight line fitted to that many neighbouring points, the '
+                             'steepest such stretch: steadier on noisy data (e.g. 5-15).'),
                     'window': ParamSpec(
                         'Onset window (V vs RHE)', 'range_auto',
                         help='The tangent is taken at the steepest point (max dI/dE) in this '
@@ -1214,6 +1255,33 @@ def potentials_at_currents(E, I, currents_mA, min_run=1, branch='forward'):
             for x in currents_mA}
 
 
+def tafel_line(E, I, lo, hi, min_points=5, branch='forward'):
+    """(a in V, b in V/decade) of E = a + b*log10(I / mA) through the points
+    of one branch in [lo, hi] with I > 0, or NaNs."""
+    Ew, Iw = branch_window(E, I, lo, hi, branch)
+    m = Iw > 0
+    Ew, Iw = Ew[m], Iw[m]
+    if Ew.size < min_points:
+        return np.nan, np.nan
+    x = np.log10(Iw)
+    if np.ptp(x) <= 0:
+        return np.nan, np.nan
+    b, a = np.polyfit(x, Ew, 1)
+    return float(a), float(b)
+
+
+def tafel_overpotential(a, b, E_eq, currents_mA):
+    """From the Tafel line E = a + b*log10(I): {current: overpotential
+    eta = E(I) - E_eq in mV} and log10 of the exchange current (mA), where
+    the line reaches E_eq (eta = 0). Both are read off the fitted line, so
+    outside the window they are extrapolations."""
+    if not (np.isfinite(a) and np.isfinite(b)) or b == 0:
+        return {x: np.nan for x in currents_mA}, np.nan
+    eta = {x: ((a + b * np.log10(float(x)) - E_eq) * 1000.0 if float(x) > 0 else np.nan)
+           for x in currents_mA}
+    return eta, float((E_eq - a) / b)
+
+
 def tafel_fit(E, I, lo, hi, min_points=5, branch='forward'):
     """Straight line E = a + b*log10(I) through the points of one branch in
     [lo, hi] with I > 0. Returns (b in mV/decade, R^2, n points)."""
@@ -1261,7 +1329,12 @@ def _act_columns(v, curve):
     if v.key == 'E_at_I':
         return [f'act_E_at_{_ekey(x)}mA_{_br(v)}_{curve}' for x in v.params['currents_mA']]
     if v.key == 'tafel':
-        return [f'act_tafel_{_br(v)}_mVdec_{curve}', f'act_tafel_{_br(v)}_R2_{curve}']
+        cols = [f'act_tafel_{_br(v)}_mVdec_{curve}', f'act_tafel_{_br(v)}_R2_{curve}']
+        if v.params.get('overpotential'):
+            cols += [f'act_tafel_{_br(v)}_eta_{_ekey(x)}mA_mV_{curve}'
+                     for x in v.params.get('eta_currents_mA') or []]
+            cols += [f'act_tafel_{_br(v)}_log_i0_{curve}']
+        return cols
     if v.key == 'top':
         return [f'act_I_top_{curve}', f'act_E_top_{curve}']
     raise KeyError(v.key)
@@ -1276,8 +1349,17 @@ def _act_compute(ctx, v, curve):
         return {f'act_E_at_{_ekey(x)}mA_{_br(v)}_{curve}': res[x] for x in xs}
     if v.key == 'tafel':
         win = tuple(v.params['window'])
-        b, r2, _n = tafel_fit(c.E, c.I, *win, branch=v.params.get('branch') or 'backward')
-        return {f'act_tafel_{_br(v)}_mVdec_{curve}': b, f'act_tafel_{_br(v)}_R2_{curve}': r2}
+        br = v.params.get('branch') or 'backward'
+        b, r2, _n = tafel_fit(c.E, c.I, *win, branch=br)
+        out = {f'act_tafel_{_br(v)}_mVdec_{curve}': b, f'act_tafel_{_br(v)}_R2_{curve}': r2}
+        if v.params.get('overpotential'):
+            xs = v.params.get('eta_currents_mA') or []
+            aa, bb = tafel_line(c.E, c.I, *win, branch=br)
+            eta, log_i0 = tafel_overpotential(aa, bb, float(v.params.get('E_eq', 1.23)), xs)
+            for x in xs:
+                out[f'act_tafel_{_br(v)}_eta_{_ekey(x)}mA_mV_{curve}'] = eta[x]
+            out[f'act_tafel_{_br(v)}_log_i0_{curve}'] = log_i0
+        return out
     if v.key == 'top':
         i_top, e_top = top_of_scan(c.E, c.I)
         return {f'act_I_top_{curve}': i_top, f'act_E_top_{curve}': e_top}
@@ -1305,7 +1387,8 @@ ACTIVITY = MetricFamily(
                              'value; blank if the scan never gets there.'),
                     'min_run': _MIN_RUN_SPEC}),
         Variant('tafel', 'Tafel slope',
-                params={'window': [1.44, 1.49], 'branch': 'backward'},
+                params={'window': [1.44, 1.49], 'branch': 'backward', 'overpotential': False,
+                        'E_eq': 1.23, 'eta_currents_mA': [0.05]},
                 param_spec={
                     'branch': ParamSpec(
                         'Sweep', 'choice', options=BRANCHES,
@@ -1319,7 +1402,18 @@ ACTIVITY = MetricFamily(
                              'currents only): slope in mV/decade and R^2. A low R^2 means the '
                              'window is not a Tafel region. UOR and OER have their straight '
                              'stretches at different potentials: set it in each tab. Try '
-                             'windows with Show or Test.')}),
+                             'windows with Show or Test.'),
+                    'overpotential': ParamSpec(
+                        'Overpotential columns', 'bool',
+                        help='Also the overpotential eta = E - E_eq (mV) at the currents below '
+                             'and the exchange current log10(i0 / mA) where eta = 0, both read '
+                             'off the fitted Tafel line (outside the window: extrapolated).'),
+                    'E_eq': ParamSpec(
+                        'Equilibrium potential E_eq (V vs RHE)', 'number',
+                        help='OER: 1.23 V. UOR: 0.37 V (set in the UOR tab).'),
+                    'eta_currents_mA': ParamSpec(
+                        'Overpotential at currents (mA)', 'numbers', lo=0,
+                        help='One column per current: eta at that current on the Tafel line.')}),
         Variant('top', 'Current at the top of the scan'),
     ],
     compute=_act_compute, columns=_act_columns,
@@ -1601,7 +1695,7 @@ FAMILY_BY_KEY = {f.key: f for f in METRIC_FAMILIES}
 GROUPS = ('OER', 'UOR')
 UOR_NAMES = ['UOS', 'UOR']
 # UOR values that differ from the OER defaults: {(family, variant): {param: value}}
-UOR_DEFAULTS = {('activity', 'tafel'): {'window': [1.40, 1.48]}}
+UOR_DEFAULTS = {('activity', 'tafel'): {'window': [1.40, 1.48], 'E_eq': 0.37}}
 
 
 def default_selection(families=None):
