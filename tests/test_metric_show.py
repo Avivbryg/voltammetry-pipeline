@@ -73,6 +73,20 @@ def test_missing_curve_is_explained_not_drawn():
     assert values == {} and lines == []
 
 
+def test_trend_plot():
+    cycles = [1, 50, 100, 150]
+    values = {'Qa_cap_raw': [1.0, 2.0, np.nan, 3.0], 'QcQa_cap_raw': [0.4, 0.5, 0.55, 0.6]}
+    fig = Figure()
+    ms.draw_trend(fig, cycles, values, current=100, computing=(4, 10))
+    axes = fig.get_axes()
+    assert len(axes) == 2                                   # the ratio on its own axis
+    assert 'computing 4/10' in axes[0].get_title()
+    labels = [t.get_text() for t in fig.legends[0].get_texts()]
+    assert 'Qa_cap_raw  (1 blank)' in labels and 'QcQa_cap_raw (right)' in labels
+    ms.draw_trend(fig, cycles, {'onset_raw_E_p5': [1.3, 1.31, 1.32, 1.33]}, n_all=300)
+    assert len(fig.get_axes()) == 1 and '4 of 300' in fig.get_axes()[0].get_title()
+
+
 if __name__ == '__main__':
     tests = [f for k, f in sorted(globals().items()) if k.startswith('test_')]
     for f in tests:

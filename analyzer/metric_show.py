@@ -430,6 +430,79 @@ def _activity(fig, ctx, v, curve, values):
 _DRAW = {'onset': _onset, 'integration': _integration, 'activity': _activity}
 
 
+# ---------------------------------------------------------------- values vs cycle
+
+def _right_axis(col):
+    """Columns drawn on the right axis of the trend plot: a different
+    quantity from the variant's main one (a ratio, R^2, a potential next to
+    a current)."""
+    return col.startswith('QcQa_') or '_R2_' in col or col.startswith('act_E_top_')
+
+
+def _unit(col):
+    if col.startswith(('onset_', 'act_E_')):
+        return 'V vs RHE'
+    if col.startswith(('Qa_', 'Qc_')):
+        return 'mA*s'
+    if col.startswith('QcQa_') or '_R2_' in col:
+        return ''
+    if '_mVdec_' in col:
+        return 'mV/decade'
+    if col.startswith('act_I_'):
+        return 'mA'
+    return ''
+
+
+def draw_trend(fig, cycles, values, current=None, computing=None, n_all=None):
+    """The variant's columns against cycle number: `cycles` (list) and
+    `values` {column: [value per cycle]}; the current cycle marked.
+    computing = (done, total) while values are still being computed."""
+    fig.clear()
+    ax = fig.add_subplot(1, 1, 1)
+    axr = None
+    x = np.asarray(cycles, dtype=float)
+    left_units, right_units = set(), set()
+    for j, (col, ys) in enumerate(values.items()):
+        y = np.asarray(ys, dtype=float)
+        col_c = COLORS[j % len(COLORS)]
+        if _right_axis(col):
+            axr = axr or ax.twinx()
+            target = axr
+            right_units.add(_unit(col))
+        else:
+            target = ax
+            left_units.add(_unit(col))
+        n_ok = int(np.isfinite(y).sum())
+        target.plot(x, y, '.-', color=col_c, ms=4, lw=0.8,
+                    label=f"{col}{'' if n_ok == y.size else f'  ({y.size - n_ok} blank)'}"
+                          + (' (right)' if target is axr else ''))
+        if current is not None and current in cycles:
+            yc = y[cycles.index(current)]
+            if np.isfinite(yc):
+                target.plot([current], [yc], 'o', ms=9, mfc='none', mec='#222222', mew=1.4)
+    if current is not None:
+        ax.axvline(current, color='#333333', lw=1.0, ls=':')
+    ax.set_xlabel('cycle')
+    ax.set_ylabel(', '.join(u for u in left_units if u) or 'value')
+    if axr is not None:
+        axr.set_ylabel(', '.join(u for u in right_units if u) or 'ratio')
+    title = 'Values against cycle'
+    if computing:
+        title += f' - computing {computing[0]}/{computing[1]}'
+    elif n_all and len(cycles) < n_all:
+        title += f' ({len(cycles)} of {n_all} cycles, spread)'
+    ax.set_title(title + '\n(click a point to show that cycle)', fontsize=9)
+    handles, labels = ax.get_legend_handles_labels()
+    if axr is not None:
+        h2, l2 = axr.get_legend_handles_labels()
+        handles, labels = handles + h2, labels + l2
+    if handles:
+        fig.legend(handles, labels, fontsize=7, loc='lower center', ncol=1, frameon=False)
+    n = max(1, len(labels))
+    fig.subplots_adjust(left=0.17, right=0.85 if axr is not None else 0.95, top=0.9,
+                        bottom=min(0.55, 0.12 + 0.035 * n))
+
+
 def draw(fig, ctx, fam, v, curve):
     """Draw variant `v` of family `fam` (as built by mf.build_families, with
     the settings to show) on cycle `ctx`, curve 'raw' or 'corr'. Returns

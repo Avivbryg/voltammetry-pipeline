@@ -3767,7 +3767,7 @@ class ShowWindow(tk.Toplevel):
         super().__init__(metrics)
         self.metrics, self.app, self.fam, self.var = metrics, metrics.app, fam, var
         self.title(f"Show: {fam.label} > {var.label}")
-        self.geometry("1150x820")
+        self.geometry("1560x840")
         self.transient(metrics)
         sample = getattr(self.app, '_test_sample', None)
         self.sample = sample
@@ -3800,10 +3800,22 @@ class ShowWindow(tk.Toplevel):
         self.txt.pack(side='bottom', fill='x', padx=8, pady=(0, 8))
         self.txt.tag_configure('bold', font=('TkDefaultFont', 9, 'bold'))
         self.txt.tag_configure('bad', foreground=MetricsDialog.ERR)
+        body = tk.PanedWindow(self, orient='horizontal', sashwidth=5, sashrelief='raised')
+        body.pack(fill='both', expand=True, padx=8)
+        left, right = tk.Frame(body), tk.Frame(body)
+        body.add(left, stretch='always', minsize=500)
+        body.add(right, stretch='never', minsize=280, width=430)
         self.fig = Figure(figsize=(11, 6), dpi=90)
-        self.canvas = FigureCanvasTkAgg(self.fig, self)
-        NavigationToolbar2Tk(self.canvas, self).update()
-        self.canvas.get_tk_widget().pack(fill='both', expand=True, padx=8)
+        self.canvas = FigureCanvasTkAgg(self.fig, left)
+        NavigationToolbar2Tk(self.canvas, left).update()
+        self.canvas.get_tk_widget().pack(fill='both', expand=True)
+        # right: the values against cycle number (click a point to show that cycle)
+        self.tfig = Figure(figsize=(4.8, 6), dpi=90)
+        self.tcanvas = FigureCanvasTkAgg(self.tfig, right)
+        self.tcanvas.get_tk_widget().pack(fill='both', expand=True)
+        self.tcanvas.mpl_connect('button_press_event', self._trend_click)
+        self._trend = None
+        self._trend_gen = 0
 
         self._data = {}
         if not self.files:
@@ -3900,6 +3912,79 @@ class ShowWindow(tk.Toplevel):
         self.txt.insert('end', "Settings as in the form now (not yet applied); pH, reference "
                                "and smoothing from the main window.", '')
         self.txt.config(state='disabled')
+        self._trend_request(fam, var, curve, sel, path, c)
+
+    # ---------- values against cycle number (right) ----------
+    TREND_MAX = 200     # at most this many cycles of a file, spread evenly
+    TREND_BUDGET = 0.06 # seconds of computing per step, so the window stays responsive
+
+    def _trend_request(self, fam, var, curve, sel, path, current):
+        """Compute the variant on the file's cycles (again only when the file,
+        curve or settings changed), a few at a time; else just move the
+        marker of the current cycle."""
+        settings = self.metrics._test_settings()
+        key = (path, curve, json.dumps(sel, sort_keys=True, default=str),
+               json.dumps(settings, sort_keys=True, default=str))
+        if self._trend is not None and self._trend['key'] == key:
+            self._trend['current'] = current
+            self._trend_draw()
+            return
+        cycles, ocv = self._cycles_of(path)
+        keys = list(cycles)
+        if len(keys) > self.TREND_MAX:
+            pos = np.linspace(0, len(keys) - 1, self.TREND_MAX).round().astype(int)
+            keys = [keys[i] for i in sorted(set(pos))]
+        self._trend_gen += 1
+        self._trend = dict(key=key, gen=self._trend_gen, fam=fam, var=var, curve=curve, sel=sel,
+                           settings=settings, path=path, ocv=ocv, todo=keys, n_all=len(cycles),
+                           done=[], values={}, current=current)
+        self.after(1, self._trend_step, self._trend_gen)
+
+    def _trend_step(self, gen):
+        tr = self._trend
+        if tr is None or tr['gen'] != gen or not self.winfo_exists():
+            return                       # a newer request replaced this one
+        cycles, _ = self._cycles_of(tr['path'])
+        smoother = lambda y: self.app._maybe_smooth(y, for_what='derivatives')
+        t0 = time.perf_counter()
+        while tr['todo'] and time.perf_counter() - t0 < self.TREND_BUDGET:
+            c = tr['todo'].pop(0)
+            E, I, t = cycles[c]
+            vals = {}
+            try:
+                ctx = cv_core.cycle_context(E, I, t, tr['ocv'], os.path.basename(tr['path']), c,
+                                            tr['settings'], tr['sel'], smoother=smoother)
+                if ctx is not None and ctx.curve(tr['curve']) is not None:
+                    vals = tr['fam'].compute(ctx, tr['var'], tr['curve'])
+            except Exception:
+                vals = {}
+            tr['done'].append(c)
+            for col in tr['fam'].columns(tr['var'], tr['curve']):
+                tr['values'].setdefault(col, []).append(float(vals.get(col, np.nan)))
+        self._trend_draw()
+        if tr['todo']:
+            self.after(1, self._trend_step, gen)
+
+    def _trend_draw(self):
+        tr = self._trend
+        if tr is None:
+            return
+        n_done, n_sel = len(tr['done']), len(tr['done']) + len(tr['todo'])
+        metric_show.draw_trend(self.tfig, tr['done'], tr['values'], tr['current'],
+                               computing=(n_done, n_sel) if tr['todo'] else None,
+                               n_all=tr['n_all'])
+        self.tcanvas.draw()
+
+    def _trend_click(self, event):
+        """Click on the trend plot: show the nearest computed cycle."""
+        tr = self._trend
+        if tr is None or event.xdata is None or not tr['done']:
+            return
+        c = min(tr['done'], key=lambda k: abs(k - event.xdata))
+        values = [int(v) for v in self.cyc_box.cget('values')]
+        if c in values:
+            self.cyc_box.current(values.index(c))
+            self.redraw()
 
 
 class TestSampleDialog(tk.Toplevel):
