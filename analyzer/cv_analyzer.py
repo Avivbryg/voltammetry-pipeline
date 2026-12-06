@@ -3878,7 +3878,6 @@ class ShowWindow(tk.Toplevel):
             self.canvas.draw_idle()
             self._message(f"Cycle {c} has no potential sweep (too few points).", bad=True)
             return
-        self.fig.set_size_inches(11, 7.5 if var.key == 'ksigma' else 6)
         try:
             explain, lines, values = metric_show.draw(self.fig, ctx, fam, var, curve)
         except Exception as e:
@@ -3886,7 +3885,7 @@ class ShowWindow(tk.Toplevel):
             self.canvas.draw_idle()
             self._message(f"Could not draw this cycle: {type(e).__name__}: {e}", bad=True)
             return
-        self.canvas.draw_idle()
+        self.canvas.draw()
         self.txt.config(state='normal')
         self.txt.delete('1.0', 'end')
         self.txt.insert('end', "How it works: ", 'bold')
