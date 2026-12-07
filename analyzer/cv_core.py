@@ -523,7 +523,7 @@ def learned_for_file(path, settings, selection, cycles=None, cycles_all=None, oc
             continue
         peaks[c] = {cv: (lambda pk: (pk[0], pk[2]))(ctx.peaks(cv))
                     for cv in ('raw', 'corr') if ctx.curve(cv) is not None}
-    out = {'ptrack': mf.learn_track_potentials(peaks, ref, last)}
+    out = {'ptrack': mf.learn_track_potentials(peaks, ref, last, lp['n_cycles'])}
     if len(_LEARNED) > 500:
         _LEARNED.clear()
     _LEARNED[key] = out

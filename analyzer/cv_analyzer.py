@@ -3000,14 +3000,16 @@ PARAM_HELP = [
 
     ('track_E_an_ag_raw, track_E_cat_ag_raw, track_E_an_bb_raw, track_E_cat_bb_raw; '
      'track_Ia_ag_raw, track_Ia_bb_raw, track_Ic_ag_raw, track_Ic_bb_raw',
-     "Learned peak tracking. The peak potentials around cycle X (default 100; the median of "
-     "the set number of cycles) are taken as the alpha/gamma couple (ag), those of the last "
-     "cycles of the file as the beta/beta couple (bb). The four potentials are the same in "
+     "Learned peak tracking. The anodic and the cathodic peak of cycle X (default 100) "
+     "are taken as the alpha/gamma couple (ag), those of the last cycle of the file as the "
+     "beta/beta couple (bb); one peak each (a last cycle cut short, without the peak, is "
+     "skipped for the one before it). The four potentials are the same in "
      "every row of the file; every cycle gives the forward current at both anodic potentials "
      "and the backward current at both cathodic ones, so the shift from alpha/gamma to "
      "beta/beta can be followed.",
-     "מעקב פיקים נלמד. פוטנציאלי הפיקים סביב מחזור X (ברירת מחדל 100; החציון של מספר המחזורים "
-     "שנקבע) הם זוג אלפא/גאמה (ag), ואלה של המחזורים האחרונים בקובץ הם זוג בטא/בטא (bb). ארבעת "
+     "מעקב פיקים נלמד. הפיק האנודי והפיק הקתודי של מחזור X (ברירת מחדל 100) הם זוג אלפא/גאמה "
+     "(ag), ואלה של המחזור האחרון בקובץ הם זוג בטא/בטא (bb); פיק אחד לכל אחד (מחזור אחרון "
+     "שנקטע בלי הפיק מוחלף בזה שלפניו). ארבעת "
      "הפוטנציאלים זהים בכל שורות הקובץ; כל מחזור נותן את הזרם קדימה בשני הפוטנציאלים האנודיים "
      "ואת הזרם אחורה בשני הקתודיים, כך שאפשר לעקוב אחר המעבר מאלפא/גאמה לבטא/בטא."),
 

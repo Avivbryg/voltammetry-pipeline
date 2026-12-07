@@ -64,9 +64,10 @@ EXPLAIN = {
         "peak potential. The potentials are the same in every cycle (right: the values "
         "against cycle show how the current at that place changes).",
     ('ptrack', 'learned'):
-        "Learned from the whole file: the peak potentials around cycle X (median over the set "
-        "number of cycles) are the alpha/gamma couple, those of the last cycles the beta/beta "
-        "couple. Every cycle gives the current of the rising branch at both anodic potentials "
+        "Learned from the whole file: the anodic and the cathodic peak of cycle X are the "
+        "alpha/gamma couple, those of the last cycle the beta/beta couple (one peak each; a "
+        "median of several cycles if set). "
+        "Every cycle gives the current of the rising branch at both anodic potentials "
         "and of the falling branch at both cathodic ones (dashed: alpha/gamma, dotted: "
         "beta/beta), so the shift of the current from one phase to the other can be followed.",
     ('onset', 'capline'):
@@ -697,15 +698,21 @@ def _ptrack_learned(fig, ctx, v, curve, values):
                             mfc=col if ph == 'ag' else 'white', mew=1.5)
             ax.plot([], [], color=col, ls=ls,
                     label=f'{what} {name} at {_fmt(Et, "V")}: {_fmt(val, "mA")}')
-    for ph, k, name in (('ag', 'ref', 'alpha/gamma'), ('bb', 'last', 'beta/beta')):
-        cyc = lr.get(k) or []
-        span = (f"cycles {cyc[0]}-{cyc[-1]}" if len(cyc) > 1 else
-                f"cycle {cyc[0]}" if cyc else "no cycles")
-        lines.append(f"{name}: median peak potentials of {span} (Peaks windows): "
-                     f"Epa {_fmt(lr.get('an_' + ph), 'V')}, Epc {_fmt(lr.get('cat_' + ph), 'V')}.")
-    if lr and lr.get('ref') and lr.get('last') and set(lr['ref']) & set(lr['last']):
-        lines.append("The file ends near cycle X: the two sets of cycles overlap, so the "
-                     "alpha/gamma and beta/beta potentials are not independent.")
+    used = lr.get('used') or {}
+
+    def span(cyc):
+        cyc = sorted(cyc or [])
+        return (f"cycles {cyc[0]}-{cyc[-1]}" if len(cyc) > 1 else
+                f"cycle {cyc[0]}" if cyc else "no cycle with this peak")
+    for ph, name in (('ag', 'alpha/gamma'), ('bb', 'beta/beta')):
+        lines.append(f"{name}: Epa {_fmt(lr.get('an_' + ph), 'V')} from "
+                     f"{span(used.get('an_' + ph))}, Epc {_fmt(lr.get('cat_' + ph), 'V')} from "
+                     f"{span(used.get('cat_' + ph))} (Peaks windows).")
+    ag = set(used.get('an_ag', []) + used.get('cat_ag', []))
+    bb = set(used.get('an_bb', []) + used.get('cat_bb', []))
+    if ag & bb:
+        lines.append("The file ends at cycle X: the alpha/gamma and beta/beta potentials come "
+                     "from the same cycle.")
     ax.legend(fontsize=8, loc='upper left')
     return lines
 

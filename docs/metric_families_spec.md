@@ -148,10 +148,11 @@ carry the setting, e.g. `onset_p10_raw`, `onset_k5_raw`, `onset_abs0p5mA_raw`.
 - *fixed*: forward current at a set anodic peak potential (`track_Ia_*`)
   and backward current at a set cathodic peak potential (`track_Ic_*`),
   raw and corr. The potentials are the same in every cycle.
-- *learned*: the potentials come from the file. The median peak potentials
-  (Peaks windows) of `n_cycles` cycles around `ref_cycle` X (default 100,
-  5) are the alpha/gamma couple, those of the last `n_cycles` cycles the
-  beta/beta couple. Columns `track_E_{an,cat}_{ag,bb}_*` (the potentials,
+- *learned*: the potentials come from the file. The anodic and the cathodic
+  peak (Peaks windows) of cycle `ref_cycle` X (default 100) are the
+  alpha/gamma couple, those of the last cycle the beta/beta couple, one
+  peak each (`n_cycles` > 1: the median of that many cycles; a last cycle
+  without the peak falls back to the one before). Columns `track_E_{an,cat}_{ag,bb}_*` (the potentials,
   constant within a file) and `track_I{a,c}_{ag,bb}_*` (forward current at
   the anodic, backward at the cathodic potentials, every cycle). Computed
   once per file before its cycles (`cv_core.learned_for_file`), passed to

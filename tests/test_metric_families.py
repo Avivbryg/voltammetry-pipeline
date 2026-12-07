@@ -726,16 +726,23 @@ def test_peak_tracking_currents():
 
 
 def test_learned_track_cycles_and_medians():
+    # default: the single cycle X, and the last cycle (with earlier ones to fall back on)
+    ref, last = mf.track_learning_cycles(range(1, 1001), 100, 1)
+    assert ref == [100] and last == [995, 996, 997, 998, 999, 1000]
     ref, last = mf.track_learning_cycles(range(1, 1001), 100, 5)
-    assert ref == [98, 99, 100, 101, 102] and last == [996, 997, 998, 999, 1000]
-    ref, last = mf.track_learning_cycles(range(1, 51), 100, 5)       # ends before X
-    assert ref == [] and last == [46, 47, 48, 49, 50]
-    peaks = {98: {'raw': (1.40, 1.30)}, 99: {'raw': (1.41, np.nan)}, 100: {'raw': (1.42, 1.32)},
-             999: {'raw': (1.45, 1.35)}, 1000: {'raw': (1.46, 1.36)}}
-    lr = mf.learn_track_potentials(peaks, [98, 99, 100], [999, 1000])['raw']
-    assert lr['an_ag'] == 1.41 and abs(lr['cat_ag'] - 1.31) < 1e-12
-    assert abs(lr['an_bb'] - 1.455) < 1e-12 and abs(lr['cat_bb'] - 1.355) < 1e-12
-    assert np.isnan(mf.learn_track_potentials(peaks, [], [999])['raw']['an_ag'])
+    assert ref == [98, 99, 100, 101, 102] and last[-5:] == [996, 997, 998, 999, 1000]
+    ref, _ = mf.track_learning_cycles(range(1, 51), 100, 1)            # ends before X
+    assert ref == []
+    peaks = {100: {'raw': (1.40, 1.30)},
+             999: {'raw': (1.45, 1.35)}, 1000: {'raw': (np.nan, 1.36)}}  # last cycle cut short
+    lr = mf.learn_track_potentials(peaks, [100], [999, 1000], 1)['raw']
+    assert lr['an_ag'] == 1.40 and lr['cat_ag'] == 1.30
+    assert lr['an_bb'] == 1.45 and lr['used']['an_bb'] == [999]       # fell back to 999
+    assert lr['cat_bb'] == 1.36 and lr['used']['cat_bb'] == [1000]
+    assert np.isnan(mf.learn_track_potentials(peaks, [], [999], 1)['raw']['an_ag'])
+    med = mf.learn_track_potentials({1: {'raw': (1.40, 1.3)}, 2: {'raw': (1.42, 1.3)},
+                                     3: {'raw': (1.47, 1.3)}}, [1, 2, 3], [3], 3)['raw']
+    assert med['an_ag'] == 1.42
 
 
 def test_learned_track_on_a_file():

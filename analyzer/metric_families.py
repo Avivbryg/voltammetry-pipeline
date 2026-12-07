@@ -1172,15 +1172,16 @@ FIXED_E = MetricFamily(
 # the potential does not move from cycle to cycle, so the columns follow the
 # current of the peak's place even when the peak shifts or fades. 'fixed'
 # takes the two potentials as set. 'learned' takes them from the file: the
-# peak potentials around cycle X (default 100) are the alpha/gamma couple,
-# those of the last cycles the beta/beta couple (the film ages from
+# anodic and the cathodic peak of cycle X (default 100) are the alpha/gamma
+# couple (one peak each), those of the last cycle the beta/beta couple (the film ages from
 # alpha/gamma Ni(OH)2/NiOOH into the beta phases); every cycle is then
 # measured at all four potentials. The learning needs the whole file, so it
 # runs once per file before the cycles (cv_core.learned_for_file) and
 # reaches the cycles through CycleContext.learned.
 
 TRACK_E = {'E_anodic': 1.42, 'E_cathodic': 1.33}
-TRACK_LEARN = {'ref_cycle': 100, 'n_cycles': 5}
+TRACK_LEARN = {'ref_cycle': 100, 'n_cycles': 1}
+TRACK_LAST_SPARE = 5   # earlier cycles to fall back on when the last ones have no peak
 TRACK_PHASES = ('ag', 'bb')          # alpha/gamma, beta/beta
 
 
@@ -1207,28 +1208,35 @@ def track_learning_params(selection):
 
 
 def track_learning_cycles(have, ref_cycle, n_cycles):
-    """(cycles around ref_cycle, the last cycles): n_cycles each, from the
-    cycle numbers in the file `have`."""
+    """(cycles at ref_cycle, the last cycles) from the cycle numbers in the
+    file `have`: cycle X itself (n_cycles = 1, the default), or n_cycles
+    around it; the last n_cycles cycles, plus TRACK_LAST_SPARE earlier ones
+    to fall back on (a last cycle cut short has no peak)."""
     have = sorted(int(c) for c in have)
     n = max(1, int(n_cycles))
     lo = int(ref_cycle) - (n - 1) // 2
     ref = [c for c in have if lo <= c < lo + n]
-    return ref, have[-n:]
+    return ref, have[-(n + TRACK_LAST_SPARE):]
 
 
-def learn_track_potentials(peaks, ref, last):
-    """peaks: {cycle: {curve: (anodic E, cathodic E)}}. The median peak
-    potentials of the `ref` cycles (alpha/gamma) and of the `last` cycles
-    (beta/beta), per curve: {curve: {'an_ag', 'cat_ag', 'an_bb', 'cat_bb'
-    (V, NaN if no peak was found there), 'ref', 'last' (the cycles)}}."""
+def learn_track_potentials(peaks, ref, last, n_cycles=1):
+    """peaks: {cycle: {curve: (anodic E, cathodic E)}}. Per curve, the peak
+    potentials of the `ref` cycles (alpha/gamma; with several, their
+    median) and of the last n_cycles of the `last` cycles that have that
+    peak (beta/beta): {curve: {'an_ag', 'cat_ag', 'an_bb', 'cat_bb' (V,
+    NaN if no peak was found), 'used': {same keys: [cycles]}}}."""
+    n = max(1, int(n_cycles))
     out = {}
     for curve in ('raw', 'corr'):
-        d = {'ref': list(ref), 'last': list(last)}
+        d = {'used': {}}
         for ph, cyc in (('ag', ref), ('bb', last)):
             for j, pk in enumerate(('an', 'cat')):
-                vals = [peaks[c][curve][j] for c in cyc if c in peaks and curve in peaks[c]]
-                vals = [x for x in vals if np.isfinite(x)]
-                d[f'{pk}_{ph}'] = float(np.median(vals)) if vals else np.nan
+                got = [(c, peaks[c][curve][j]) for c in cyc
+                       if c in peaks and curve in peaks[c] and np.isfinite(peaks[c][curve][j])]
+                if ph == 'bb':
+                    got = got[-n:]          # the latest cycles that have the peak
+                d[f'{pk}_{ph}'] = float(np.median([e for _, e in got])) if got else np.nan
+                d['used'][f'{pk}_{ph}'] = [c for c, _ in got]
         out[curve] = d
     return out
 
@@ -1283,14 +1291,16 @@ PEAK_TRACK = MetricFamily(
                       param_spec={
                           'ref_cycle': ParamSpec(
                               'alpha/gamma cycle X', 'int',
-                              help='The peak potentials found around this cycle are the '
-                                   'alpha/gamma couple (columns ..._ag).'),
+                              help='The anodic and the cathodic peak of this cycle are the '
+                                   'alpha/gamma couple (columns ..._ag); those of the last '
+                                   'cycle the beta/beta couple (..._bb). The peaks are those '
+                                   'of Peaks (its windows).'),
                           'n_cycles': ParamSpec(
                               'Cycles for each potential', 'int',
-                              help='The median peak potential of this many cycles around X, '
-                                   'and of this many last cycles of the file (the beta/beta '
-                                   'couple, columns ..._bb). The peaks are those of Peaks '
-                                   '(its windows).')})],
+                              help='1 (default): the peak of cycle X and of the last cycle. '
+                                   'More: the median peak potential of that many cycles around '
+                                   'X and of that many last cycles. A last cycle without the '
+                                   'peak (cut short) is skipped for the one before it.')})],
     compute=_track_compute, columns=_track_columns, default_on=False)
 
 
