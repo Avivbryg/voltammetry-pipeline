@@ -8,3 +8,4 @@ Thumbs.db
 sample_data/demo_large/
 explorer/cv_explorer_favorites.json
 explorer/cv_explorer_config.json
+explorer/cv_explorer_param_names.json

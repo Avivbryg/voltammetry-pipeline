@@ -18,6 +18,7 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 
 import screening as sc
+import param_names as pn
 
 TAB_TEXT = "Screening"
 
@@ -131,7 +132,7 @@ class ScreeningTab:
 
     def _signature(self):
         return (tuple(self.app._get_filtered_experiment_stems()), len(self.app.experiments),
-                self.target.get(), self.method.get(), self.cycles.get(), self.pm.get(),
+                pn.cb_get(self.target), self.method.get(), self.cycles.get(), self.pm.get(),
                 self.change.get(), self.norm.get(), self.ref.get())
 
     def schedule(self, delay=300):
@@ -168,14 +169,20 @@ class ScreeningTab:
         stems = self.app._get_filtered_experiment_stems()
         params = sorted({p for s in stems for p in self.app.experiments[s].numeric_cols
                          if p not in sc.NOT_PARAMS and not p.startswith('flag_')})
-        keep = self.target.get()
-        self.target['values'] = params
-        if keep in params:
-            self.target.set(keep)
-        elif 'cathodic_E_raw' in params:
-            self.target.set('cathodic_E_raw')
-        elif params:
-            self.target.set(params[0])
+        keep = pn.cb_get(self.target)
+        if keep not in params:
+            keep = 'cathodic_E_raw' if 'cathodic_E_raw' in params else (params[0] if params else None)
+        pn.set_combobox(self.target, params, keep=keep)
+
+    def refresh_names(self):
+        """Columns renamed, or names switched: the target box, table and plots."""
+        self.refresh_targets()
+        if self.summary is not None:
+            sel = self.tree.selection()
+            self._fill_table(self.summary, self.cycles_used)
+            if sel and self.tree.exists(sel[0]):
+                self.tree.selection_set(sel[0])
+            self.plot_selected()
 
     def _long_table(self):
         parts = []
@@ -193,10 +200,10 @@ class ScreeningTab:
 
     # ---------------- run ----------------
     def run(self):
-        target = self.target.get()
+        target = pn.cb_get(self.target)
         if not target:
             self.refresh_targets()
-            target = self.target.get()
+            target = pn.cb_get(self.target)
         df = self._long_table()
         if df is None or not target:
             self._msg('showwarning', "Load experiments first (a results folder).")
@@ -211,7 +218,7 @@ class ScreeningTab:
             return
         params = [p for p in sc.param_columns(df)]
         if target not in params:
-            self._msg('showerror', f"'{target}' has no values in these experiments.")
+            self._msg('showerror', f"'{pn.name(target)}' has no values in these experiments.")
             return
         self._ran = self._signature()
         prev = self.tree.selection()
@@ -261,14 +268,15 @@ class ScreeningTab:
                 return '' if not np.isfinite(v) else f"{v:.2f}" if abs(v) >= 0.01 else f"{v:.0e}"
             return str(v)
         for i, r in s.iterrows():
-            self.tree.insert('', 'end', iid=str(i), values=[fmt(r.get(c, '')) for c in cols],
+            vals = [pn.name(r[c]) if c == 'param' else fmt(r.get(c, '')) for c in cols]
+            self.tree.insert('', 'end', iid=str(i), values=vals,
                              tags=('derived',) if r['derived_from_target'] else ())
 
     def export(self):
         if self.summary is None:
             return
         fn = filedialog.asksaveasfilename(defaultextension='.csv',
-                                          initialfile=f"screening_{self.target.get()}.csv")
+                                          initialfile=f"screening_{pn.cb_get(self.target)}.csv")
         if fn:
             self.summary.to_csv(fn, index=False)
             self.status.config(text=f"Saved {fn}")
@@ -279,7 +287,7 @@ class ScreeningTab:
         if not sel or self.summary is None:
             return
         r = self.summary.loc[int(sel[0])]
-        g, p, target = r['group'], r['param'], self.target.get()
+        g, p, target = r['group'], r['param'], pn.cb_get(self.target)
         n = int(self.scatter_n.get() or self.cycles_used[0])
         unit = lambda q: sc.unit_of(q, self.normalized)
         self.fig.clear()
@@ -293,14 +301,14 @@ class ScreeningTab:
         a1.set_xscale('log')
         a1.set_xlabel('cycle N')
         a1.set_ylabel(f"{self.method.get()} r")
-        a1.set_title(f"{p} vs {target}", fontsize=9)
+        a1.set_title(f"{pn.name(p)} vs {pn.name(target)}", fontsize=9)
         a1.legend(fontsize=7)
 
         v = sc.at_cycle(self.long[self.long['meas'] == g], n, self.pm_used, [p, target])
         for an, sub in v.groupby('anion'):
             a2.scatter(sub[p], sub[target], label=an, s=28)
-        a2.set_xlabel(f"{p} [{unit(p)}]")
-        a2.set_ylabel(f"{target} [{unit(target)}]")
+        a2.set_xlabel(pn.label(p, unit(p)))
+        a2.set_ylabel(pn.label(target, unit(target)))
         a2.set_title(f"{g}, cycle {n} ± {self.pm_used}", fontsize=9)
         a2.legend(fontsize=6, ncol=2)
 
@@ -310,8 +318,8 @@ class ScreeningTab:
                         label=f"{an} (n={int(sub['n'].max())})")
         a3.set_xscale('log')
         a3.set_xlabel('cycle N')
-        a3.set_ylabel(f"{p} [{unit(p)}]")
-        a3.set_title(f"{p} by anion ({g}), mean ± sd", fontsize=9)
+        a3.set_ylabel(pn.label(p, unit(p)))
+        a3.set_title(f"{pn.name(p)} by anion ({g}), mean ± sd", fontsize=9)
         a3.legend(fontsize=6, ncol=2)
         self.canvas.draw_idle()
 

@@ -160,11 +160,12 @@ After stage 1 there is one CSV per experiment, with one row per cycle and about 
 
 **Load the export folder → pick a parameter → tick experiments (or a whole anion) → compare**
 
-- **Experiments vs Cycles** (the main view): one parameter against cycle number for many experiments, one colour per anion. Clicking an anion selects all of its experiments, and the plot updates as the selection changes.
+- **Experiments vs Cycles** (the main view): one or more parameters against cycle number for many experiments, one colour per anion. *+ Add parameter* adds another parameter box (✕ removes one); each parameter has its own line style, and a parameter in a second unit (e.g. mA next to V) gets the right-hand axis. Clicking an anion selects all of its experiments, and the plot updates as the selection changes.
 - **Shared Y range**: by default the Y axis spans the parameter's range over every loaded experiment of the same measurement type. Graphs of different anions then sit on the same scale and can be placed side by side.
 - **Combined table**: CV Analyzer's `_batch/all_cycles.csv` (every experiment in one file) can be loaded like a folder: it is split back into its experiments by the `experiment` column, with their settings records. Lists and reports without a `cycle` column are left out.
 - **Metadata from the file name**: anion, station, electrode, measurement type and laborant are read from the name that CV Analyzer's export dialog writes (`Anion_Station_Electrode_Measurement_Laborant.csv`). The measurement wording in graph titles comes from CV Analyzer's naming settings.
 - **Parameter tree with favorites**: built from the columns of the loaded files (`explorer/param_catalog.py`): curve (raw, OER-corrected, scan & quality) → family (peaks, charge, onset, fixed potentials, junction, capacitive current, peak integration, OER / UOR activity, quality) → group, with the unit of every column, also on the axes. Columns no pattern matches are listed under *Other columns*. The tree follows the loaded files: it is rebuilt from their columns on every load. Parameters are chosen with check boxes, also in the Favorites folder (a parameter ticked there is ticked everywhere); double-click toggles a favorite.
+- **Readable names**: lists and plots show a name with its unit instead of the column name, e.g. `raw_I_fwd_1p375` → *Current at 1.375 V, forward (raw) [mA]* (built-in names in `explorer/param_catalog.py`, `display_name`). The CSV columns keep their names. Right-click a parameter in a tree to rename it (*Built-in name* undoes it) or copy its column name; the *Column names* box in the top bar shows the column names everywhere instead.
 - **Relative values and anions**: *Values: relative to cycles a–b* plots every experiment against its own median over those cycles (Δ mV for potentials, % for currents and charges); *Median per anion* draws one line and an interquartile band per anion. The same choice is in *Params vs Cycles* and *Scatter* (both axes relative, so experiments can be compared there too).
 - **Quality warnings and settings**: *Hide values with a quality warning* removes, from the plot, the values of the plotted parameter that the analysis flagged (from the settings record of batch results); *Settings record…* shows what produced an experiment's file (preset, windows, pH, smoothing, version, warnings).
 - **Screening**: which parameters go together with a target parameter across experiments, at each cycle N and in their change between two cycles, within each measurement type (see the tab). *Target Correlations* now compares experiments by default; stacking every cycle shows a warning, since it turns the common drift with cycle number into correlations.
@@ -186,7 +187,7 @@ From CV Analyzer, **Open in CV Explorer** (in the analysis tab, next to Export) 
 
 To try it on synthetic data: run `sample_data/make_demo_dataset.py`, open `sample_data/demo_large/` in CV Analyzer, analyze and export each file, then load the export folder in CV Explorer. In the demo, `cathodic_E_raw` and `raw_I_bwd_1p45` under *Experiments vs Cycles* show the two built-in trends.
 
-Favorites and the last folder are saved next to the script (`cv_explorer_favorites.json`, `cv_explorer_config.json`).
+Favorites, your parameter names and the last folder are saved next to the script (`cv_explorer_favorites.json`, `cv_explorer_param_names.json`, `cv_explorer_config.json`).
 
 ### Units
 
