@@ -2965,6 +2965,14 @@ PARAM_HELP = [
      "מתאימים קו ישר לענף העולה בחלון קו הבסיס (ברירת מחדל 1.00-1.10 V, מתחת לפיק). "
      "ה-onset הוא הפוטנציאל הראשון שבו הזרם עולה על הקו ב-n פעמים הפיזור (סטיית התקן) "
      "של נקודות קו הבסיס."),
+    ('onset_cap<I>mA_raw  (e.g. onset_cap0p01mA_raw)',
+     "A straight line is fitted to the rising branch in the capacitive window (empty: the "
+     "window of Capacitive current), where there is no faradaic current. The onset is the "
+     "first potential where the current exceeds that line by a set current (0.01 mA = "
+     "0p01mA): an absolute amount above the capacitive current, the same for every sample.",
+     "מתאימים קו ישר לענף העולה בחלון הקיבולי (ריק: החלון של Capacitive current), שבו אין "
+     "זרם פאראדי. ה-onset הוא הפוטנציאל הראשון שבו הזרם עולה על הקו בזרם קבוע (0.01 mA = "
+     "0p01mA): כמות מוחלטת מעל הזרם הקיבולי, זהה לכל הדגימות."),
     ('onset_tangent_raw',
      "The tangent at the steepest point of the rise (largest dI/dE) is extended down to "
      "the baseline line; the onset is where they meet. The textbook construction.",
@@ -2977,6 +2985,18 @@ PARAM_HELP = [
      "הפוטנציאל של dI/dE הגדול ביותר (העלייה התלולה ביותר, נקודת הפיתול של שפת הפיק) "
      "ושל d²I/dE² הגדול ביותר (הכיפוף החד ביותר, היכן שהעלייה מתחילה). משתמש בהחלקת "
      "הנגזרות."),
+
+    ('section', "Peak tracking at set potentials (Metrics…)", "מעקב פיקים בפוטנציאלים קבועים (Metrics…)"),
+    ('track_Ia_raw, track_Ic_raw  (and _corr)',
+     "The anodic peak followed by the forward-sweep current at the anodic peak potential, "
+     "the cathodic peak by the backward-sweep current at the cathodic peak potential. The "
+     "potentials are set under Metrics… (separately for OER and UOR) and stay the same in "
+     "every cycle, so the columns show how the current at the peak's place changes, also "
+     "when the peak shifts or fades. Off in the Default preset.",
+     "הפיק האנודי נעקב לפי הזרם בסריקה קדימה בפוטנציאל הפיק האנודי, והקתודי לפי הזרם בסריקה "
+     "אחורה בפוטנציאל הפיק הקתודי. הפוטנציאלים נקבעים ב-Metrics… (בנפרד ל-OER ול-UOR) וזהים "
+     "בכל מחזור, כך שהעמודות מראות איך משתנה הזרם במקום הפיק, גם כשהפיק זז או דועך. כבוי "
+     "ב-preset ‏Default."),
 
     ('section', "Peak shape (Metrics… > Peaks)", "צורת הפיקים (Metrics… > Peaks)"),
     ('Ehalf_raw',
@@ -4170,6 +4190,8 @@ class ShowWindow(tk.Toplevel):
         current (mA) and so a line on the plot."""
         out = {}
         for name, sp in self.tvar.param_spec.items():
+            if (self.fam.key, self.tvar.key, name) == ('onset', 'capline', 'thresholds_mA'):
+                continue    # measured from the sloped capacitive line, not from zero
             if sp.kind in ('range', 'range_auto'):
                 out[name] = 'E'
             elif sp.kind in ('numbers', 'number') and '(V' in sp.label:

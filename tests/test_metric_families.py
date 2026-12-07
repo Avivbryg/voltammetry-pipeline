@@ -699,6 +699,31 @@ def test_words_param():
     assert mf.parse_param(spec, '') == []
 
 
+
+def test_onset_above_capacitive_line():
+    # sloped capacitive line I = 0.01*E, then a faradaic rise from 1.40 V
+    E = np.concatenate([np.linspace(1.0, 1.6, 601), np.linspace(1.6, 1.0, 601)[1:]])
+    I = 0.01 * E + np.where(E > 1.40, 2.0 * (E - 1.40), 0.0)
+    base = mf.fit_baseline(E, I, 1.0, 1.1)
+    assert abs(base[0] - 0.01) < 1e-9
+    res = mf.onset_above_line(E, I, 1.3, 1.6, base, [0.02, 0.1])
+    assert abs(res[0.02] - 1.41) < 2e-3 and abs(res[0.1] - 1.45) < 2e-3
+    # a plain absolute threshold would mix in the sloped capacitive current
+    assert abs(mf.onset_absolute(E, I, 1.3, 1.6, [0.02])[0.02] - 1.41) > 0.005
+
+
+def test_peak_tracking_currents():
+    E = np.concatenate([np.linspace(1.0, 1.6, 601), np.linspace(1.6, 1.0, 601)[1:]])
+    I = np.concatenate([np.full(601, 0.5), np.full(600, -0.3)]) + 0.0 * E
+    ia, ic = mf.track_currents(E, I, 1.42, 1.33)
+    assert abs(ia - 0.5) < 1e-9 and abs(ic + 0.3) < 1e-9
+    assert all(np.isnan(x) for x in mf.track_currents(E, I, 1.7, 0.9))
+    sel = mf.default_selection()
+    assert not sel['families']['ptrack']['on']
+    fam = mf.FAMILY_BY_KEY['ptrack']
+    assert fam.columns(fam.variants[0], 'corr') == ['track_Ia_corr', 'track_Ic_corr']
+
+
 if __name__ == '__main__':
     tests = [f for n, f in sorted(globals().items()) if n.startswith('test_')]
     for f in tests:

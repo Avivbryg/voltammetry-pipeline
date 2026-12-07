@@ -132,6 +132,10 @@ carry the setting, e.g. `onset_p10_raw`, `onset_k5_raw`, `onset_abs0p5mA_raw`.
   current (e.g. 0.1, 0.5, 1 mA). Simple and comparable between samples.
 - *Threshold above baseline*: fit a line to a pre-peak window, onset = first
   E where I − baseline > n·σ of the baseline residuals.
+- *Absolute current above the capacitive line*: fit a line to the forward
+  scan in the capacitive window (empty = the window of Capacitive current),
+  onset = first E where I − line ≥ a set current (mA). Columns
+  `onset_cap<x>mA_raw`.
 - *Tangent intersection*: intersection of the baseline line with the tangent
   at the steepest point of the rising edge (max dI/dE). The textbook
   definition.
@@ -139,6 +143,12 @@ carry the setting, e.g. `onset_p10_raw`, `onset_k5_raw`, `onset_abs0p5mA_raw`.
 - Option for all onset variants: anodic window (the Ni²⁺/Ni³⁺ peak, as
   today) or a separate OER/UOR window, so the onset of catalysis can be
   defined separately from the onset of the redox peak.
+
+**Peak tracking at set potentials** (`ptrack`)
+- *fixed*: forward current at a set anodic peak potential (`track_Ia_*`)
+  and backward current at a set cathodic peak potential (`track_Ic_*`),
+  raw and corr. The potentials are the same in every cycle. A learned
+  variant (potentials taken from the data) is planned.
 
 **Peaks (more)**
 - *E½* = (Epa + Epc) / 2: the formal-potential estimate of the couple; often

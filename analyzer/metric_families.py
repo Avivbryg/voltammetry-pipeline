@@ -443,6 +443,23 @@ def onset_absolute(E, I, lo, hi, thresholds_mA, min_run=1):
     return out
 
 
+def onset_above_line(E, I, lo, hi, baseline, thresholds_mA, min_run=1):
+    """{x: first E where I - (a*E + b) >= x mA} on the forward sweep, with
+    (a, b) the straight line `baseline` = (a, b, sigma, n) from fit_baseline
+    (fitted in the non-faradaic, capacitive region)."""
+    a, b = baseline[0], baseline[1]
+    out = {x: np.nan for x in thresholds_mA}
+    if not (np.isfinite(a) and np.isfinite(b)):
+        return out
+    Ew, Iw = forward_window(E, I, lo, hi)
+    if Ew.size < 3:
+        return out
+    excess = Iw - (a * Ew + b)
+    for x in thresholds_mA:
+        out[x] = first_sustained_crossing(Ew, excess, float(x), min_run)
+    return out
+
+
 def onset_above_baseline(E, I, lo, hi, baseline, n_sigmas, min_run=1):
     """{n: first E where I - baseline > n * sigma}. `baseline` = (a, b, sigma, n)
     from fit_baseline."""
@@ -945,6 +962,13 @@ def _baseline(ctx, curve, window):
     return ctx.cache[key]
 
 
+def capline_window(ctx, v):
+    """The capacitive region of the 'capline' onset: its own window, or the
+    window of the capacitive current family."""
+    w = v.params.get('cap_window')
+    return tuple(w) if w else tuple(ctx.cap_window)
+
+
 def _onset_columns(v, curve):
     if v.key == 'percentile':
         return [f'onset_{curve}_E_p{_ekey(p)}' for p in v.params['percentiles']]
@@ -954,6 +978,8 @@ def _onset_columns(v, curve):
         return [f'onset_abs{_ekey(x)}mA_{curve}' for x in v.params['thresholds_mA']]
     if v.key == 'baseline':
         return [f'onset_base{_ekey(n)}sd_{curve}' for n in v.params['n_sigmas']]
+    if v.key == 'capline':
+        return [f'onset_cap{_ekey(x)}mA_{curve}' for x in v.params['thresholds_mA']]
     if v.key == 'tangent':
         return [f'onset_tangent_{curve}']
     if v.key == 'dmax':
@@ -998,6 +1024,19 @@ def _onset_compute(ctx, v, curve):
                     ctx.flag('onset_window', f'onset_base{_ekey(n)}sd_{curve}',
                              f"already above the baseline at {lo:g} V")
         return {f'onset_base{_ekey(n)}sd_{curve}': res[n] for n in ns}
+    if v.key == 'capline':
+        xs = v.params['thresholds_mA']
+        base = _baseline(ctx, curve, capline_window(ctx, v))
+        res = onset_above_line(c.E, c.I, lo, hi, base, xs, min_run=_min_run(ctx, v))
+        Ew, Iw = forward_window(c.E, c.I, lo, hi)
+        a, b = base[0], base[1]
+        if Iw.size and np.isfinite(a) and np.isfinite(b):
+            excess0 = Iw[0] - (a * Ew[0] + b)
+            for x in xs:
+                if np.isnan(res[x]) and excess0 >= float(x):
+                    ctx.flag('onset_window', f'onset_cap{_ekey(x)}mA_{curve}',
+                             f"already {excess0:.3g} mA above the capacitive line at {lo:g} V")
+        return {f'onset_cap{_ekey(x)}mA_{curve}': res[x] for x in xs}
     if v.key == 'tangent':
         base = _baseline(ctx, curve, v.params['baseline_window'])
         return {f'onset_tangent_{curve}':
@@ -1053,6 +1092,22 @@ ONSET = MetricFamily(
                     'baseline_window': _BASELINE_SPEC,
                     'min_run': _MIN_RUN_SPEC,
                     'window': _WINDOW_SPEC}),
+        Variant('capline', 'Absolute current above the capacitive line', default_on=False,
+                params={'thresholds_mA': [0.005, 0.01, 0.02], 'cap_window': None,
+                        'min_run': None, 'window': None},
+                param_spec={
+                    'thresholds_mA': ParamSpec(
+                        'Thresholds above the line (mA)', 'numbers', lo=0,
+                        help='Onset = first E where the current exceeds the capacitive line by '
+                             'this much (an absolute current, not a multiple of the noise). '
+                             'One column per value.'),
+                    'cap_window': ParamSpec(
+                        'Capacitive window (V vs RHE)', 'range_auto',
+                        help='A straight line is fitted to the forward sweep here (no '
+                             'faradaic current) and extended under the rise. Empty = the '
+                             'window of Capacitive current.'),
+                    'min_run': _MIN_RUN_SPEC,
+                    'window': _WINDOW_SPEC}),
         Variant('tangent', 'Tangent intersection', default_on=False,
                 params={'baseline_window': list(BASELINE_WINDOW), 'window': None,
                         'fit_points': 1},
@@ -1105,6 +1160,56 @@ FIXED_E = MetricFamily(
                           help='Three columns per potential: forward, backward, '
                                'forward minus backward. Empty if the scan does not reach it.')})],
     compute=_fixedE_compute, columns=_fixedE_columns)
+
+
+# ---- Peak tracking at set potentials ----
+#
+# The anodic peak is followed by the forward current at one potential, the
+# cathodic peak by the backward current at another: unlike the peak search,
+# the potential does not move from cycle to cycle, so the columns follow the
+# current of the peak's place even when the peak shifts or fades. 'fixed'
+# takes the two potentials as set; a learned variant (potentials taken from
+# the data) is to follow.
+
+TRACK_E = {'E_anodic': 1.42, 'E_cathodic': 1.33}
+
+
+def _track_columns(v, curve):
+    return [f'track_Ia_{curve}', f'track_Ic_{curve}']
+
+
+def track_currents(E, I, e_anodic, e_cathodic):
+    """(forward current at e_anodic, backward current at e_cathodic), mA,
+    interpolated on each branch; NaN where the scan does not reach it."""
+    Ef, If, Eb, Ib = split_forward_backward(E, I)
+    if Ef is None:
+        return np.nan, np.nan
+    return _safe_interp_1d(Ef, If, float(e_anodic)), _safe_interp_1d(Eb, Ib, float(e_cathodic))
+
+
+def _track_compute(ctx, v, curve):
+    c = ctx.curve(curve)
+    ia, ic = track_currents(c.E, c.I, v.params['E_anodic'], v.params['E_cathodic'])
+    return {f'track_Ia_{curve}': ia, f'track_Ic_{curve}': ic}
+
+
+PEAK_TRACK = MetricFamily(
+    key='ptrack', label='Peak tracking at set potentials',
+    description='Follows the anodic and the cathodic peak through the cycles by the current at '
+                'the potential of each peak: the forward current at the anodic peak potential '
+                'and the backward current at the cathodic one. The potentials stay the same in '
+                'every cycle, so the columns show how the current at that place changes.',
+    curves=('raw', 'corr'),
+    variants=[Variant('fixed', 'Set potentials',
+                      params=dict(TRACK_E),
+                      param_spec={
+                          'E_anodic': ParamSpec(
+                              'Anodic peak potential (V vs RHE)', 'number',
+                              help='Forward-sweep current here: column track_Ia.'),
+                          'E_cathodic': ParamSpec(
+                              'Cathodic peak potential (V vs RHE)', 'number',
+                              help='Backward-sweep current here: column track_Ic.')})],
+    compute=_track_compute, columns=_track_columns, default_on=False)
 
 
 # ---- Junction ----
@@ -1625,8 +1730,8 @@ def quality_enabled(sel):
 
 # Display and export order.
 # QUALITY last: its checks read the values of all the others.
-METRIC_FAMILIES = [PEAKS, CHARGE, ONSET, FIXED_E, JUNCTION, CAPACITIVE, INTEGRATION, ACTIVITY,
-                   QUALITY]
+METRIC_FAMILIES = [PEAKS, CHARGE, ONSET, FIXED_E, PEAK_TRACK, JUNCTION, CAPACITIVE, INTEGRATION,
+                   ACTIVITY, QUALITY]
 
 ID_COLUMNS = ['file', 'cycle']
 

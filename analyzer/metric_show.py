@@ -17,8 +17,8 @@ import numpy as np
 import metric_families as mf
 
 # families that can be drawn (the quality checks are not a quantity of the curve)
-SUPPORTED = ('peaks', 'charge', 'onset', 'fixedE', 'junction', 'capacitive', 'integration',
-             'activity')
+SUPPORTED = ('peaks', 'charge', 'onset', 'fixedE', 'ptrack', 'junction', 'capacitive',
+             'integration', 'activity')
 
 GREY = '#b8b8b8'
 LINE = '#1f5fa8'      # the branch the variant works on
@@ -58,6 +58,16 @@ EXPLAIN = {
         "At each set potential, the current of the rising and of the falling branch, "
         "interpolated between the two nearest points, and their difference. Blank if the scan "
         "does not reach that potential.",
+    ('ptrack', 'fixed'):
+        "The anodic peak is followed by the current of the rising branch at the anodic peak "
+        "potential, the cathodic peak by the current of the falling branch at the cathodic "
+        "peak potential. The potentials are the same in every cycle (right: the values "
+        "against cycle show how the current at that place changes).",
+    ('onset', 'capline'):
+        "A straight line is fitted to the rising branch in the capacitive window (no "
+        "faradaic current) and extended under the rise. The onset is the first potential "
+        "where the current is above that line by the set current (dashed lines), for the "
+        "set number of points in a row.",
     ('junction', 'range'):
         "Inside the search range, the potential where the rising and the falling branch meet "
         "(their currents are equal), with the current of each branch there.",
@@ -197,7 +207,8 @@ def _onset(fig, ctx, v, curve, values):
     ax0.axvspan(lo, hi, color=WIN, zorder=0, label='onset window')
 
     # detail: the rising branch, from the baseline window (if any) to the top of the window
-    bw = v.params.get('baseline_window')
+    bw = (list(mf.capline_window(ctx, v)) if key == 'capline'
+          else v.params.get('baseline_window'))
     d_lo = min(lo, bw[0]) if bw else lo
     Ef, If = mf.forward_window(c.E, c.I, d_lo, hi)
     Ew, Iw = mf.forward_window(c.E, c.I, lo, hi)
@@ -299,6 +310,38 @@ def _onset(fig, ctx, v, curve, values):
                     lines.append("Blank: the tangent is not steeper than the baseline, or the "
                                  "lines cross above the steepest point.")
         _ylim_around(ax1, If)
+
+    elif key == 'capline':
+        a, b, sd, n = mf._baseline(ctx, curve, tuple(bw))
+        ax1.axvspan(bw[0], bw[1], color='#e3f1e8', zorder=0, label='capacitive window')
+        ax0.axvspan(bw[0], bw[1], color='#e3f1e8', zorder=0)
+        if np.isfinite(a):
+            xs = np.array([d_lo, hi])
+            ax1.plot(xs, a * xs + b, color=BASE, lw=1.2, label='capacitive line')
+            lines.append(f"Capacitive line: I = {a:.4g}*E + {b:.4g} mA from {n} points.")
+            for j, x in enumerate(v.params['thresholds_mA']):
+                col = COLORS[j % len(COLORS)]
+                xs2 = np.array([lo, hi])
+                ax1.plot(xs2, a * xs2 + b + x, color=col, lw=0.8, ls='--')
+                e = values.get(f'onset_cap{mf._ekey(x)}mA_{curve}', np.nan)
+                if np.isfinite(e):
+                    ax1.plot([e], [a * e + b + x], 'o', color=col,
+                             label=f'+{x:g} mA: {e:.3f} V')
+                    _mark_v(ax0, e, col)
+                else:
+                    _blank(ax1, col, f'+{x:g} mA',
+                           _why_blank(Iw - (a * Ew + b), x) if Ew.size else '')
+        else:
+            lines.append("Capacitive line: too few points in the capacitive window.")
+        xmax = max([float(x) for x in v.params['thresholds_mA']] or [0])
+        if np.isfinite(a) and xmax > 0:
+            # zoomed on the line and the thresholds: the rise leaves through the top
+            yl = a * np.array([d_lo, hi]) + b
+            ax1.set_ylim(float(yl.min()) - 3 * xmax, float(yl.max()) + 6 * xmax)
+            lines.append("Right: zoomed on the line and the thresholds (zoom out with the "
+                         "toolbar to see the whole rise).")
+        else:
+            _ylim_around(ax1, If)
 
     elif key == 'dmax':
         if Ew.size >= 5:
@@ -623,6 +666,35 @@ def _fixedE(fig, ctx, v, curve, values):
     return lines
 
 
+# ---------------------------------------------------------------- peak tracking
+
+def _ptrack(fig, ctx, v, curve, values):
+    c = ctx.curve(curve)
+    ax = fig.add_subplot(1, 1, 1)
+    _full(ax, c, None)
+    Ef, If = _branch(c, 'fwd')
+    Eb, Ib = _branch(c, 'bwd')
+    ax.plot(Ef, If, color='#c0392b', lw=1.2, label='rising branch')
+    ax.plot(Eb, Ib, color=LINE, lw=1.2, label='falling branch')
+    lines = []
+    for name, col, mk, what in (('E_anodic', '#c0392b', 'o', 'Ia'), ('E_cathodic', LINE, 's', 'Ic')):
+        Et = float(v.params[name])
+        val = values.get(f'track_{what}_{curve}', np.nan)
+        ax.axvline(Et, color=col, lw=0.9, ls='--')
+        if np.isfinite(val):
+            ax.plot([Et], [val], mk, color=col, ms=7)
+        ax.plot([], [], color=col, ls='--', label=f'{what} at {Et:g} V: {_fmt(val, "mA")}')
+        if not np.isfinite(val):
+            lines.append(f"{what}: blank, the scan reaches {np.nanmin(c.E):.3f}-"
+                         f"{np.nanmax(c.E):.3f} V.")
+    aE, _, cE, _ = ctx.peaks(curve)
+    if np.isfinite(aE) or np.isfinite(cE):
+        lines.append(f"In this cycle the peak search finds Epa {_fmt(aE, 'V')}, "
+                     f"Epc {_fmt(cE, 'V')}.")
+    ax.legend(fontsize=8, loc='upper left')
+    return lines
+
+
 # ---------------------------------------------------------------- junction
 
 def _junction(fig, ctx, v, curve, values):
@@ -693,6 +765,7 @@ def _capacitive(fig, ctx, v, curve, values):
 
 
 _DRAW = {'peaks': _peaks, 'charge': _charge, 'onset': _onset, 'fixedE': _fixedE,
+         'ptrack': _ptrack,
          'junction': _junction, 'capacitive': _capacitive, 'integration': _integration,
          'activity': _activity}
 

@@ -14,7 +14,8 @@ pattern return None and are listed under "Other columns".
 import re
 
 # family display order
-FAMILIES = ['Peaks', 'Charge', 'Onset', 'Currents at fixed potentials', 'Junction',
+FAMILIES = ['Peaks', 'Charge', 'Onset', 'Currents at fixed potentials',
+            'Peak tracking at set potentials', 'Junction',
             'Capacitive current', 'Peak integration', 'OER / UOR activity',
             'Quality flags', 'Scan information']
 CURVES = ['Raw', 'Corr', 'Scan & quality']
@@ -39,11 +40,14 @@ RULES = [
     (r'^onset_(raw|corr)_E_k', 'Onset', 'Curvature k*sigma', 'V'),
     (r'^onset_abs', 'Onset', 'Absolute current threshold', 'V'),
     (r'^onset_base', 'Onset', 'Threshold above baseline', 'V'),
+    (r'^onset_cap', 'Onset', 'Above the capacitive line', 'V'),
     (r'^onset_tangent', 'Onset', 'Tangent intersection', 'V'),
     (r'^onset_d2?Imax', 'Onset', 'Derivative maximum', 'V'),
     (r'^(raw|corr)_I_fwd_', 'Currents at fixed potentials', 'Forward', 'mA'),
     (r'^(raw|corr)_I_bwd_', 'Currents at fixed potentials', 'Backward', 'mA'),
     (r'^(raw|corr)_I_for_back_', 'Currents at fixed potentials', 'Forward - backward', 'mA'),
+    (r'^track_Ia_', 'Peak tracking at set potentials', 'Anodic (forward current)', 'mA'),
+    (r'^track_Ic_', 'Peak tracking at set potentials', 'Cathodic (backward current)', 'mA'),
     (r'^(raw|corr)_junction_E', 'Junction', 'Junction potential', 'V'),
     (r'^(raw|corr)_junction_', 'Junction', 'Junction currents', 'mA'),
     (r'^cap_Cdl_mF_', 'Capacitive current', 'Cdl', 'mF'),
