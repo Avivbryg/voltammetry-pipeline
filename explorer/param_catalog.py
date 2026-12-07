@@ -122,3 +122,101 @@ def build_tree(columns):
                 ordered[curve][fam] = {g: sorted(cols, key=_num_key)
                                        for g, cols in sorted(tree[curve][fam].items())}
     return ordered, sorted(other)
+
+
+# ---------------------------------------------------------------------------
+# Readable names
+# ---------------------------------------------------------------------------
+# The column names stay as they are in the CSV files; these are the names
+# the Explorer shows in its parameter lists and on its plots. A user can
+# rename any column (saved on this computer, see the Explorer); display_name
+# gives the built-in name when there is none.
+
+def _num(tok):
+    """'1p375' -> '1.375', 'm0p2' -> '-0.2'."""
+    return tok.replace('m', '-', 1) if tok.startswith('m') else tok.replace('p', '.')
+
+
+_BR = {'fwd': 'forward', 'bwd': 'backward'}
+_PH = {'gamma': 'γ', 'beta': 'β'}
+_SIDE = {'a': 'Anodic', 'c': 'Cathodic', 'an': 'Anodic', 'cath': 'Cathodic'}
+
+# (regex on the column without its _raw / _corr ending, name or function of the match)
+NAME_RULES = [
+    (r'(anodic|cathodic)_E', lambda m: f"{m[1].capitalize()} peak potential"),
+    (r'(anodic|cathodic)_I', lambda m: f"{m[1].capitalize()} peak current"),
+    (r'I_ratio', "Peak current ratio Ia/|Ic|"),
+    (r'dEp', "Peak separation ΔEp"),
+    (r'Ehalf', "Half-wave potential E½"),
+    (r'FWHM_(an|cath)', lambda m: f"{_SIDE[m[1]]} peak width FWHM"),
+    (r'Q_end', "Net charge of the cycle"),
+    (r'onset_E_p(\d+)', lambda m: f"Onset, {m[1]} % of the current range"),
+    (r'onset_E_k(\d+)', lambda m: f"Onset, curvature {m[1]}σ"),
+    (r'onset_abs(\w+)mA', lambda m: f"Onset at I = {_num(m[1])} mA"),
+    (r'onset_base(\d+)sd', lambda m: f"Onset, baseline + {m[1]}σ"),
+    (r'onset_cap(\w+)mA', lambda m: f"Onset, {_num(m[1])} mA above the capacitive line"),
+    (r'onset_tangent', "Onset, tangent intersection"),
+    (r'onset_dImax', "Onset, steepest rise (max dI/dE)"),
+    (r'onset_d2Imax', "Onset, sharpest bend (max d²I/dE²)"),
+    (r'I_fwd_(m?\d+(?:p\d+)?)', lambda m: f"Current at {_num(m[1])} V, forward"),
+    (r'I_bwd_(m?\d+(?:p\d+)?)', lambda m: f"Current at {_num(m[1])} V, backward"),
+    (r'I_for_back_(m?\d+(?:p\d+)?)', lambda m: f"Current at {_num(m[1])} V, forward − backward"),
+    (r'track_fix_Ic_(gamma|beta)', lambda m: f"Cathodic current at the set {_PH[m[1]]} potential"),
+    (r'track_E_(gamma|beta)', lambda m: f"Learned {_PH[m[1]]} peak potential"),
+    (r'track_Ic_(gamma|beta)', lambda m: f"Cathodic current at the learned {_PH[m[1]]} potential"),
+    (r'junction_E', "Junction potential"),
+    (r'junction_I_(fwd|bwd)', lambda m: f"Junction current, {_BR[m[1]]}"),
+    (r'junction_for_back', "Junction current, forward − backward"),
+    (r'cap_I(fwd|bwd)', lambda m: f"Capacitive current, {_BR[m[1]]}"),
+    (r'cap_Ihalf', "Double-layer charging current (half difference)"),
+    (r'cap_Cdl_mF', "Double-layer capacitance Cdl"),
+    (r'QcQa_(\w+)', lambda m: f"Charge ratio |Qc|/Qa ({_BASELINE.get(m[1], m[1])} baseline)"),
+    (r'Q([ac])_(\w+)', lambda m: f"{_SIDE[m[1]]} peak charge ({_BASELINE.get(m[2], m[2])} baseline)"),
+    (r'act_E_at_(\w+?)mA(?:_(fwd|bwd))?',
+     lambda m: f"Potential at {_num(m[1])} mA" + (f", {_BR[m[2]]}" if m[2] else "")),
+    (r'act_tafel_(fwd|bwd)_mVdec', lambda m: f"Tafel slope, {_BR[m[1]]}"),
+    (r'act_tafel_(fwd|bwd)_R2', lambda m: f"Tafel fit R², {_BR[m[1]]}"),
+    (r'act_tafel_(fwd|bwd)_eta_(\w+?)mA_mV',
+     lambda m: f"Overpotential at {_num(m[2])} mA (Tafel, {_BR[m[1]]})"),
+    (r'act_tafel_(fwd|bwd)_log_i0', lambda m: f"Exchange current log10(i0/mA), {_BR[m[1]]}"),
+    (r'act_I_top', "Current at the top of the scan"),
+    (r'act_E_top', "Potential at the top of the scan"),
+    (r'flag_count', "Number of quality warnings"),
+    (r'flag_(\w+)', lambda m: f"Warning: {m[1].replace('_', ' ')}"),
+    (r'scan_rate_mVs', "Scan rate"),
+    (r'E_min', "Lowest potential reached"),
+    (r'E_max', "Highest potential reached"),
+    (r'n_points', "Points in the cycle"),
+]
+_CURVE_TAG = {'raw': 'raw', 'corr': 'OER-corrected'}
+
+
+def _split_curve(col):
+    """(column without its curve marker, 'raw' / 'corr' / None)."""
+    m = re.match(r'^(raw|corr)_(.*)$', col)
+    if m:
+        return m[2], m[1]
+    m = re.match(r'^onset_(raw|corr)_(.*)$', col)
+    if m:
+        return 'onset_' + m[2], m[1]
+    m = re.match(r'^(.*)_(raw|corr)$', col)
+    if m:
+        return m[1], m[2]
+    return col, None
+
+
+def display_name(col):
+    """Readable built-in name of a column, without its unit, e.g.
+    'anodic_E_corr' -> 'Anodic peak potential (OER-corrected)'.
+    A column no rule knows keeps its own name."""
+    base, curve = _split_curve(col)
+    for rx, name in NAME_RULES:
+        m = re.fullmatch(rx, base)
+        if m:
+            text = name(m) if callable(name) else name
+            return f"{text} ({_CURVE_TAG[curve]})" if curve else text
+    return col
+
+
+def pretty_unit(unit):
+    return unit.replace('*', '·') if unit else unit

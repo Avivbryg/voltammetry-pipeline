@@ -57,6 +57,46 @@ def test_tree_structure_and_order():
     assert list(tree['Raw']) == [f for f in pc.FAMILIES if f in tree['Raw']]
 
 
+def _all_columns():
+    sel = mf.builtin_preset('Everything')
+    cols = mf.selection_columns(sel)[2:]
+    v = sel['families']['activity']['variants']
+    v['tafel']['params']['branch'] = 'forward'
+    v['tafel']['params']['eta_currents_mA'] = [1, 10]
+    v['E_at_I']['params']['branch'] = 'backward'
+    return cols + [c for c in mf.selection_columns(sel)[2:] if c not in cols]
+
+
+def test_every_column_has_a_readable_name():
+    cols = _all_columns()
+    names = {c: pc.display_name(c) for c in cols}
+    assert not [c for c, n in names.items() if n == c], 'columns without a name'
+    seen = {}
+    for c, n in names.items():
+        seen.setdefault(n, []).append(c)
+    assert not {n: cs for n, cs in seen.items() if len(cs) > 1}, 'two columns, one name'
+
+
+def test_readable_names():
+    expect = {
+        'anodic_E_raw': 'Anodic peak potential (raw)',
+        'cathodic_I_corr': 'Cathodic peak current (OER-corrected)',
+        'onset_corr_E_p10': 'Onset, 10 % of the current range (OER-corrected)',
+        'onset_cap0p01mA_raw': 'Onset, 0.01 mA above the capacitive line (raw)',
+        'raw_I_fwd_1p375': 'Current at 1.375 V, forward (raw)',
+        'corr_I_for_back_1p4': 'Current at 1.4 V, forward − backward (OER-corrected)',
+        'track_Ic_gamma_raw': 'Cathodic current at the learned γ potential (raw)',
+        'Qc_lin_raw': 'Cathodic peak charge (linear baseline) (raw)',
+        'act_E_at_0p01mA_bwd_raw': 'Potential at 0.01 mA, backward (raw)',
+        'act_tafel_fwd_eta_10mA_mV_raw': 'Overpotential at 10 mA (Tafel, forward) (raw)',
+        'flag_count': 'Number of quality warnings',
+        'scan_rate_mVs': 'Scan rate',
+        'mystery_column': 'mystery_column',
+    }
+    got = {c: pc.display_name(c) for c in expect}
+    assert got == expect, {c: got[c] for c in expect if got[c] != expect[c]}
+
+
 if __name__ == '__main__':
     tests = [f for n, f in sorted(globals().items()) if n.startswith('test_')]
     for f in tests:

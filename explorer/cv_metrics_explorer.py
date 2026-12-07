@@ -46,6 +46,7 @@ try:
     import param_catalog as _pc   # where every CV Analyzer column belongs, and its unit
 except Exception:
     _pc = None
+import param_names as pn          # readable names of the columns (lists and plots)
 import pickle
 import textwrap
 
@@ -91,6 +92,7 @@ except Exception:
     _APP_DIR = os.getcwd()
 
 FAV_PATH = os.path.join(_APP_DIR, "cv_explorer_favorites.json")
+pn.load(_APP_DIR)
 
 
 def load_favorite_params() -> set:
@@ -365,7 +367,9 @@ class ParamTree(ttk.Frame):
 
     def _leaf_text(self, p, unit="", star=True):
         box = self.BOX_ON if p in self.checked else self.BOX_OFF
-        return box + (f"★ {p}" if star and p in FAVORITE_PARAMS else p) + (f"   [{unit}]" if unit else "")
+        unit = pn.unit(p) or unit
+        shown = pn.name(p)
+        return box + (f"★ {shown}" if star and p in FAVORITE_PARAMS else shown) + (f"   [{unit}]" if unit else "")
 
     def _add_leaf(self, parent, p, unit="", star=True):
         iid = self.tree.insert(parent, "end", text=self._leaf_text(p, unit, star),
@@ -409,7 +413,7 @@ class ParamTree(ttk.Frame):
 
         if FAVORITE_PARAMS:
             fav_id = self.tree.insert("", "end", text="★ Favorites", open=True)
-            for p in sorted(FAVORITE_PARAMS):
+            for p in sorted(FAVORITE_PARAMS, key=lambda q: pn.name(q).lower()):
                 self._add_leaf(fav_id, p, _pc.unit_of(p) if _pc is not None else "", star=False)
 
         if _pc is not None and LOADED_PARAMS:
@@ -513,13 +517,52 @@ class ParamTree(ttk.Frame):
             self.tree.selection_set(item)
 
         menu = tk.Menu(self, tearoff=0)
-        is_fav = vals[0] in FAVORITE_PARAMS
+        p = vals[0]
+        menu.add_command(label=f"Column: {p}", state="disabled")
+        menu.add_separator()
+        is_fav = p in FAVORITE_PARAMS
         label = "Remove from favorites ☆" if is_fav else "Add to favorites ★"
         menu.add_command(label=label, command=self.toggle_favorites_for_selection)
+        menu.add_command(label="Rename…", command=lambda: rename_param_dialog(self, p))
+        if p in pn.CUSTOM:
+            menu.add_command(label=f"Built-in name ({pn.default_name(p)})",
+                             command=lambda: (pn.rename(p, ""), names_changed()))
+        menu.add_command(label="Copy column name",
+                         command=lambda: (self.clipboard_clear(), self.clipboard_append(p)))
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
+
+
+def names_changed():
+    """A column was renamed or the names switched: lists and plots again."""
+    for inst in list(_PARAM_TREE_INSTANCES):
+        try:
+            inst._build_tree()
+        except Exception:
+            pass
+    app = _APP[0]
+    if app is not None:
+        app._names_changed()
+
+
+_APP = [None]       # the running CVExplorer (for names_changed)
+
+
+def rename_param_dialog(parent, p):
+    """Ask for a new name of column p (empty: the built-in name)."""
+    from tkinter import simpledialog
+    new = simpledialog.askstring(
+        "Rename parameter",
+        f"Name shown for the column\n{p}\n\n(empty: the built-in name "
+        f"\"{pn.default_name(p)}\"; the CSV files keep the column name)",
+        initialvalue=pn.name(p) if not pn.STATE["columns"] else (pn.CUSTOM.get(p) or pn.default_name(p)),
+        parent=parent)
+    if new is None:
+        return
+    pn.rename(p, new)
+    names_changed()
 
 
 class AnionExperimentTree(ttk.Frame):
@@ -754,11 +797,10 @@ def infer_unit(param: str):
 
 def label_with_unit(param: str) -> str:
     u = infer_unit(param)
-    return f"{param} ({u})" if u else param
+    return f"{pn.name(param)} [{u}]" if u else pn.name(param)
 
 def y_label_for_param(param: str) -> str:
-    u = infer_unit(param)
-    return f"{param} [{u}]" if u else param
+    return label_with_unit(param)
 
 
 # ========== SECTION 6: DATA STORE ==========
@@ -933,6 +975,7 @@ class CVExplorer(tk.Tk):
             "tcorr":{"title": "", "xlabel": "Correlation r", "ylabel": ""},
         }
 
+        _APP[0] = self
         self._build_topbar()
         self._build_notebook()
 
@@ -1054,7 +1097,7 @@ class CVExplorer(tk.Tk):
             stems = self.evc_exp_tree.get_selected_stems() if hasattr(self, "evc_exp_tree") else []
         except Exception:
             stems = []
-        if stems and self.evc_param_cb.get():
+        if stems and self._evc_current_params():
             self.plot_experiments_vs_cycles()
 
     def _apply_styles_all(self):
@@ -1159,6 +1202,16 @@ class CVExplorer(tk.Tk):
         # Disable offset text
         self._disable_offset(ax)
 
+        # Experiments vs Cycles: the right-hand axis of a second unit
+        ax2 = getattr(self, "evc_ax2", None) if tabkey == "evc" else None
+        if ax2 is not None:
+            ax2.set_ylabel(self._auto.get("evc", {}).get("ylabel2", ""),
+                           fontsize=int(self.fs_label.get()))
+            ax2.tick_params(axis="both", which="both", labelsize=int(self.fs_ticks.get()))
+            if self._minor_enabled(tabkey):
+                ax2.yaxis.set_minor_locator(AutoMinorLocator())
+            self._disable_offset(ax2)
+
         # Legend show/hide (uses cached handles/labels so it can be restored
         # even after being hidden, without needing to re-plot)
         legend_var = {
@@ -1168,19 +1221,19 @@ class CVExplorer(tk.Tk):
         }.get(tabkey)
         hl_attr = {"pvc": "_pvc_legend_hl", "evc": "_evc_legend_hl", "sc": "_sc_legend_hl"}.get(tabkey)
 
+        leg_ax = ax2 if ax2 is not None else ax     # the top axes: lines do not cover it
         if legend_var is not None:
-            existing = ax.get_legend()
-            if not legend_var.get():
-                if existing is not None:
-                    existing.remove()
-            else:
+            for a in (ax, ax2):
+                if a is not None and a.get_legend() is not None:
+                    a.get_legend().remove()
+            if legend_var.get():
                 hl = getattr(self, hl_attr, None) if hl_attr else None
                 if hl and hl[0]:
                     handles, labels = hl
-                    ax.legend(handles, labels, loc="best")
+                    leg_ax.legend(handles, labels, loc="best")
 
         # Legend font size (if legend exists)
-        leg = ax.get_legend()
+        leg = leg_ax.get_legend()
         if leg is not None:
             for t in leg.get_texts():
                 t.set_fontsize(int(self.fs_legend.get()))
@@ -1276,8 +1329,33 @@ class CVExplorer(tk.Tk):
         self.filter_type.pack(side=tk.LEFT, padx=(6, 12))
         self.filter_type.bind("<<ComboboxSelected>>", lambda e: self._refresh_filters_and_lists())
 
+        ttk.Separator(top, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
+        pn.STATE["columns"] = bool(load_config().get("show_column_names", False))
+        self.colnames_var = tk.BooleanVar(value=pn.STATE["columns"])
+        ttk.Checkbutton(top, text="Column names", variable=self.colnames_var,
+                        command=self._toggle_column_names).pack(side=tk.LEFT)
+
         self.status_var = tk.StringVar(value="Load one or more CSV files to begin.")
         ttk.Label(top, textvariable=self.status_var).pack(side=tk.RIGHT)
+
+    def _toggle_column_names(self):
+        """Show the CSV column names instead of the readable names, or back."""
+        pn.STATE["columns"] = bool(self.colnames_var.get())
+        cfg = load_config()
+        cfg["show_column_names"] = pn.STATE["columns"]
+        save_config(cfg)
+        names_changed()
+
+    def _names_changed(self):
+        self._refresh_filters_and_lists()
+        if hasattr(self, "evc_param_rows"):
+            self._evc_refresh_fav_btns()
+        if hasattr(self, "nb"):
+            self._schedule_plot("evc")
+            for key in self.AUTO_PLOT:
+                self._schedule_plot(key)
+        if getattr(self, "screening", None) is not None:
+            self.screening.refresh_names()
 
     def _build_notebook(self):
         nb = ttk.Notebook(self)
@@ -1383,17 +1461,16 @@ class CVExplorer(tk.Tk):
         left_container.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
         right.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
 
-        ttk.Label(left, text="Parameter").pack(anchor="w")
-        prow = ttk.Frame(left)
-        prow.pack(anchor="w", fill=tk.X, pady=(0, 8))
-        self.evc_param_cb = ttk.Combobox(prow, state="readonly", width=36)
-        self.evc_param_cb.pack(side=tk.LEFT)
-        self.evc_param_cb.bind(
-            "<<ComboboxSelected>>",
-            lambda e: (self._evc_update_fav_btn(), self._evc_schedule_replot())
-        )
-        self.evc_fav_btn = ttk.Button(prow, text="☆", width=3, command=self._evc_toggle_favorite_current)
-        self.evc_fav_btn.pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Label(left, text="Parameters (each its own line style)").pack(anchor="w")
+        self.evc_params_box = ttk.Frame(left)
+        self.evc_params_box.pack(anchor="w", fill=tk.X)
+        self.evc_param_rows = []          # [{"frame", "cb", "fav", "rm"}]
+        self._evc_params_all = []         # the parameters the boxes offer
+        self._evc_add_param_row()
+        ttk.Button(left, text="+ Add parameter", command=self._evc_add_param_row).pack(
+            anchor="w", pady=(2, 0))
+        ttk.Label(left, text="(a second unit gets the right-hand axis)",
+                  foreground="#666").pack(anchor="w", pady=(0, 8))
 
         ttk.Label(left, text="Experiments (multi-select)").pack(anchor="w")
         self.evc_exp_tree = AnionExperimentTree(left)
@@ -1916,20 +1993,20 @@ class CVExplorer(tk.Tk):
                 except Exception:
                     pass
 
-        if hasattr(self, "evc_param_cb"):
-            self._evc_set_param_values(all_params, keep=self._evc_current_param() or None)
+        if hasattr(self, "evc_param_rows"):
+            self._evc_set_param_values(all_params)
         if hasattr(self, "evc_exp_tree"):
             self.evc_exp_tree.set_experiments(filtered, self.experiments)
             self._evc_schedule_replot()  # filters / loaded files changed -> redraw
 
-        set_combobox_values(self.sc_x_cb, all_params, keep=self.sc_x_cb.get() if hasattr(self, "sc_x_cb") else None)
-        set_combobox_values(self.sc_y_cb, all_params, keep=self.sc_y_cb.get() if hasattr(self, "sc_y_cb") else None)
+        pn.set_combobox(self.sc_x_cb, all_params, keep=pn.cb_get(self.sc_x_cb), favorites=FAVORITE_PARAMS)
+        pn.set_combobox(self.sc_y_cb, all_params, keep=pn.cb_get(self.sc_y_cb), favorites=FAVORITE_PARAMS)
         if hasattr(self, "sc_exp_tree"):
             self.sc_exp_tree.set_experiments(filtered, self.experiments)
 
         if hasattr(self, "tcorr_target_cb"):
-            keep = self.tcorr_target_cb.get() if self.tcorr_target_cb.get() in all_params else None
-            set_combobox_values(self.tcorr_target_cb, all_params, keep=keep)
+            pn.set_combobox(self.tcorr_target_cb, all_params, keep=pn.cb_get(self.tcorr_target_cb),
+                            favorites=FAVORITE_PARAMS)
         if hasattr(self, "nb"):
             for key in self.AUTO_PLOT:
                 self._schedule_plot(key)
@@ -1943,35 +2020,78 @@ class CVExplorer(tk.Tk):
         if not stem or stem not in self.experiments:
             return
 
-    # ---- Experiments vs Cycles: favorite-parameter dropdown helpers ----
+    # ---- Experiments vs Cycles: the parameter boxes ----
+    EVC_STYLES = [("-", None), ("--", None), (":", None), ("-.", None),
+                  ("-", "o"), ("--", "s"), (":", "^"), ("-.", "D")]
+
+    def _evc_add_param_row(self, col=None):
+        """One more parameter box (empty, or set to col)."""
+        row = ttk.Frame(self.evc_params_box)
+        row.pack(anchor="w", fill=tk.X, pady=(0, 2))
+        cb = ttk.Combobox(row, state="readonly", width=34)
+        cb.pack(side=tk.LEFT)
+        r = {"frame": row, "cb": cb}
+        r["fav"] = ttk.Button(row, text="☆", width=3, command=lambda: self._evc_toggle_favorite(cb))
+        r["fav"].pack(side=tk.LEFT, padx=(4, 0))
+        r["rm"] = ttk.Button(row, text="✕", width=3, command=lambda: self._evc_remove_param_row(r))
+        cb.bind("<<ComboboxSelected>>",
+                lambda e: (self._evc_refresh_fav_btns(), self._evc_schedule_replot()))
+        self.evc_param_rows.append(r)
+        pn.set_combobox(cb, self._evc_params_all, keep=col, favorites=FAVORITE_PARAMS)
+        self._evc_layout_rows()
+        self._evc_refresh_fav_btns()
+        return r
+
+    def _evc_remove_param_row(self, r):
+        if len(self.evc_param_rows) <= 1:
+            return
+        self.evc_param_rows.remove(r)
+        r["frame"].destroy()
+        self._evc_layout_rows()
+        self._evc_schedule_replot()
+
+    def _evc_layout_rows(self):
+        """The ✕ buttons only while there is more than one box."""
+        many = len(self.evc_param_rows) > 1
+        for r in self.evc_param_rows:
+            if many and not r["rm"].winfo_ismapped():
+                r["rm"].pack(side=tk.LEFT, padx=(2, 0))
+            elif not many:
+                r["rm"].pack_forget()
+
+    @property
+    def evc_param_cb(self):
+        """The first parameter box."""
+        return self.evc_param_rows[0]["cb"]
+
+    def _evc_current_params(self) -> list:
+        """The chosen parameters, in box order, each once."""
+        out = []
+        for r in getattr(self, "evc_param_rows", []):
+            c = pn.cb_get(r["cb"])
+            if c and c not in out:
+                out.append(c)
+        return out
+
     def _evc_current_param(self) -> str:
-        """Real parameter name from the combobox, stripping the '★ ' favorite marker if present."""
-        val = self.evc_param_cb.get()
-        if val.startswith("★ "):
-            return val[2:]
-        return val
+        ps = self._evc_current_params()
+        return ps[0] if ps else ""
 
     def _evc_set_param_values(self, all_params: list, keep: str = None):
-        """Fill the parameter dropdown with favorites first (starred), then the rest, A-Z."""
-        favs = sorted(p for p in all_params if p in FAVORITE_PARAMS)
-        others = sorted(p for p in all_params if p not in FAVORITE_PARAMS)
-        display = [f"★ {p}" for p in favs] + others
+        """Fill every parameter box (favorites first, starred), keeping each one's choice."""
+        self._evc_params_all = list(all_params)
+        for r in self.evc_param_rows:
+            pn.set_combobox(r["cb"], all_params, keep=pn.cb_get(r["cb"]) or None,
+                            favorites=FAVORITE_PARAMS)
+        self._evc_refresh_fav_btns()
 
-        keep_display = None
-        if keep:
-            keep_display = f"★ {keep}" if keep in FAVORITE_PARAMS else keep
+    def _evc_refresh_fav_btns(self, event=None):
+        for r in getattr(self, "evc_param_rows", []):
+            p = pn.cb_get(r["cb"])
+            r["fav"].config(text=("★" if p and p in FAVORITE_PARAMS else "☆"))
 
-        set_combobox_values(self.evc_param_cb, display, keep=keep_display)
-        self._evc_update_fav_btn()
-
-    def _evc_update_fav_btn(self, event=None):
-        if not hasattr(self, "evc_fav_btn"):
-            return
-        p = self._evc_current_param()
-        self.evc_fav_btn.config(text=("★" if p and p in FAVORITE_PARAMS else "☆"))
-
-    def _evc_toggle_favorite_current(self):
-        p = self._evc_current_param()
+    def _evc_toggle_favorite(self, cb):
+        p = pn.cb_get(cb)
         if not p:
             return
         if p in FAVORITE_PARAMS:
@@ -1979,10 +2099,7 @@ class CVExplorer(tk.Tk):
         else:
             FAVORITE_PARAMS.add(p)
         save_favorite_params(FAVORITE_PARAMS)
-
-        all_params = self._all_numeric_params(self._get_filtered_experiment_stems())
-        self._evc_set_param_values(all_params, keep=p)
-
+        self._refresh_filters_and_lists()      # stars in every box
         # keep the parameter trees (Params vs Cycles / Correlation Matrix) in sync
         for inst in list(_PARAM_TREE_INSTANCES):
             try:
@@ -2105,8 +2222,8 @@ class CVExplorer(tk.Tk):
         if mode != "relative":
             return y_label_for_param(param)
         if self._is_potential(param):
-            return f"Δ {param} [mV] vs cycles {ref[0]}-{ref[1]}"
-        return f"{param} [% of cycles {ref[0]}-{ref[1]}]"
+            return f"Δ {pn.name(param)} [mV] vs cycles {ref[0]}-{ref[1]}"
+        return f"{pn.name(param)} [% of cycles {ref[0]}-{ref[1]}]"
 
     def plot_params_vs_cycles(self):
         stem = self.pvc_exp_cb.get()
@@ -2195,6 +2312,7 @@ class CVExplorer(tk.Tk):
         stems = self.evc_exp_tree.get_selected_stems() if hasattr(self, "evc_exp_tree") else []
         if not param or not stems:
             # nothing selected -> empty graph (no pop-ups for automatic redraws)
+            self._evc_drop_twin()
             self.evc_ax.clear()
             self._evc_legend_hl = None
             self.evc_canvas.draw_idle()
@@ -2226,17 +2344,45 @@ class CVExplorer(tk.Tk):
         pad = span * pad_frac if span > 0 else (abs(hi) * 0.05 or 1.0)
         return lo - pad, hi + pad
 
+    def _evc_drop_twin(self):
+        ax2 = getattr(self, "evc_ax2", None)
+        if ax2 is not None:
+            try:
+                ax2.remove()
+            except Exception:
+                pass
+        self.evc_ax2 = None
+
+    def _evc_unit(self, param, norm):
+        if norm[0] == "relative":
+            return "mV" if self._is_potential(param) else "%"
+        return infer_unit(param) or ""
+
+    def _evc_axis_label(self, params, unit, norm):
+        if len(params) == 1:
+            return self._norm_ylabel(params[0], *norm)
+        names = ", ".join(pn.name(p) for p in params)
+        if norm[0] == "relative":
+            ref = norm[1]
+            u = (f"Δ mV vs cycles {ref[0]}-{ref[1]}" if unit == "mV"
+                 else f"% of cycles {ref[0]}-{ref[1]}")
+            return f"{names} [{u}]"
+        return f"{names} [{unit}]" if unit else names
+
     def plot_experiments_vs_cycles(self, silent: bool = False):
-        param = self._evc_current_param()
-        if not param:
-            messagebox.showwarning("No parameter", "Select a parameter.")
+        params = self._evc_current_params()
+        if not params:
+            if not silent:
+                messagebox.showwarning("No parameter", "Select a parameter.")
             return
 
         stems = self.evc_exp_tree.get_selected_stems() if hasattr(self, "evc_exp_tree") else []
         if not stems:
-            messagebox.showwarning("No experiments", "Select one or more experiments.")
+            if not silent:
+                messagebox.showwarning("No experiments", "Select one or more experiments.")
             return
 
+        self._evc_drop_twin()
         self.evc_ax.clear()
 
         anions = []
@@ -2246,89 +2392,140 @@ class CVExplorer(tk.Tk):
                 anions.append(getattr(exp, "anion", ""))
         color_map = group_color_map(anions)
 
+        norm = self._norm_settings("evc")
+        by_anion = bool(getattr(self, "evc_anion_mean_var", None) and self.evc_anion_mean_var.get())
+        multi = len(params) > 1
+
+        # one axis per unit: the first unit on the left, a second on the right;
+        # with three or more units everything shares the left axis
+        units = []
+        for p in params:
+            u = self._evc_unit(p, norm)
+            if u not in units:
+                units.append(u)
+        if len(units) == 2:
+            self.evc_ax2 = self.evc_ax.twinx()
+        ax_of = {p: (self.evc_ax2 if self.evc_ax2 is not None and self._evc_unit(p, norm) == units[1]
+                     else self.evc_ax) for p in params}
+
         plotted = 0
         plotted_anions = []
         plotted_types = set()
-        norm = self._norm_settings("evc")
-        by_anion = bool(getattr(self, "evc_anion_mean_var", None) and self.evc_anion_mean_var.get())
-        series = {}            # anion -> [pd.Series indexed by cycle]
-        for stem in stems:
-            exp = self.experiments.get(stem)
-            if exp is None:
-                continue
-            df = exp.df
-            if param not in df.columns:
-                continue
+        drawn_params = []
+        for k, param in enumerate(params):
+            ls, mk = self.EVC_STYLES[k % len(self.EVC_STYLES)]
+            ax = ax_of[param]
+            tag = f" · {pn.name(param)}" if multi else ""
+            series = {}            # anion -> [pd.Series indexed by cycle]
+            for stem in stems:
+                exp = self.experiments.get(stem)
+                if exp is None:
+                    continue
+                df = exp.df
+                if param not in df.columns:
+                    continue
 
-            x = df["cycle"].values.astype(int)
-            y = pd.to_numeric(df[param], errors="coerce").values.astype(float)
-            if self.evc_hide_flagged_var.get():
-                y[exp.flagged_mask(param, x)] = np.nan
-            y = self._transform(param, x, y, *norm)
-            m = ~np.isnan(y)
-            if not np.any(m):
-                continue
+                x = df["cycle"].values.astype(int)
+                y = pd.to_numeric(df[param], errors="coerce").values.astype(float)
+                if self.evc_hide_flagged_var.get():
+                    y[exp.flagged_mask(param, x)] = np.nan
+                y = self._transform(param, x, y, *norm)
+                m = ~np.isnan(y)
+                if not np.any(m):
+                    continue
 
-            anion = getattr(exp, "anion", "")
-            c = color_map.get(anion, None)
-            label = f"{anion} | {stem}" if anion else stem
+                anion = getattr(exp, "anion", "")
+                c = color_map.get(anion, None)
+                label = (f"{anion} | {stem}" if anion else stem) + tag
+
+                if by_anion:
+                    series.setdefault(anion, []).append(
+                        pd.Series(y[m], index=x[m]).groupby(level=0).mean())
+                else:
+                    ax.plot(x[m], y[m], label=label, color=c, alpha=0.95, ls=ls, marker=mk,
+                            ms=3, markevery=max(1, int(m.sum()) // 25) if mk else None)
+                plotted += 1
+                if param not in drawn_params:
+                    drawn_params.append(param)
+                if anion not in plotted_anions:
+                    plotted_anions.append(anion)
+                plotted_types.add(getattr(exp, "experimenttype", ""))
 
             if by_anion:
-                series.setdefault(anion, []).append(
-                    pd.Series(y[m], index=x[m]).groupby(level=0).mean())
-            else:
-                self.evc_ax.plot(x[m], y[m], label=label, color=c, alpha=0.95)
-            plotted += 1
-            if anion not in plotted_anions:
-                plotted_anions.append(anion)
-            plotted_types.add(getattr(exp, "experimenttype", ""))
-
-        if by_anion:
-            for anion, lst in sorted(series.items()):
-                # sort: experiments starting at different cycles would otherwise
-                # put the extra cycles at the end and draw a line back to them
-                tab = pd.concat(lst, axis=1).sort_index()
-                # median and interquartile band: with 2-6 experiments per anion
-                # one odd electrode must not carry the whole line
-                mid = tab.median(axis=1, skipna=True)
-                lo = tab.quantile(0.25, axis=1)
-                hi = tab.quantile(0.75, axis=1)
-                c = color_map.get(anion, None)
-                self.evc_ax.plot(mid.index, mid.values, color=c, lw=1.8,
-                                 label=f"{anion or 'Unknown'} (n={len(lst)})")
-                if len(lst) > 1:
-                    self.evc_ax.fill_between(mid.index, lo.values, hi.values,
-                                             color=c, alpha=0.18, lw=0)
+                for anion, lst in sorted(series.items()):
+                    # sort: experiments starting at different cycles would otherwise
+                    # put the extra cycles at the end and draw a line back to them
+                    tab = pd.concat(lst, axis=1).sort_index()
+                    # median and interquartile band: with 2-6 experiments per anion
+                    # one odd electrode must not carry the whole line
+                    mid = tab.median(axis=1, skipna=True)
+                    lo = tab.quantile(0.25, axis=1)
+                    hi = tab.quantile(0.75, axis=1)
+                    c = color_map.get(anion, None)
+                    ax.plot(mid.index, mid.values, color=c, lw=1.8, ls=ls, marker=mk, ms=3,
+                            markevery=max(1, len(mid) // 25) if mk else None,
+                            label=f"{anion or 'Unknown'} (n={len(lst)}){tag}")
+                    if len(lst) > 1:
+                        ax.fill_between(mid.index, lo.values, hi.values,
+                                        color=c, alpha=0.18, lw=0)
 
         if plotted == 0:
+            self._evc_drop_twin()
             if not silent:
                 messagebox.showinfo("Nothing to plot", "Selected parameter not found in the selected experiments.")
             self.evc_canvas.draw_idle()
             return
 
         # Default title = anion(s) + wording for the experiment type (see EXPERIMENT_TYPE_DESCRIPTIONS)
-        auto_title = self._evc_auto_title(plotted_anions, plotted_types, param)
+        auto_title = self._evc_auto_title(plotted_anions, plotted_types,
+                                          ", ".join(pn.name(p) for p in drawn_params))
         self._auto["evc"]["title"] = auto_title
         self._auto["evc"]["xlabel"] = "Cycle"
-        self._auto["evc"]["ylabel"] = self._norm_ylabel(param, *norm)
+        left = [p for p in drawn_params if ax_of[p] is self.evc_ax]
+        right = [p for p in drawn_params if ax_of[p] is not self.evc_ax]
+        if len(units) > 2:
+            self._auto["evc"]["ylabel"] = ("Value" if norm[0] != "relative" else
+                                           f"Δ mV (potentials) / % (others) vs cycles {norm[1][0]}-{norm[1][1]}")
+        else:
+            self._auto["evc"]["ylabel"] = self._evc_axis_label(left, units[0], norm) if left else ""
+        self._auto["evc"]["ylabel2"] = (self._evc_axis_label(right, units[1], norm)
+                                        if right and self.evc_ax2 is not None else "")
+        if self.evc_ax2 is not None and not right:
+            self._evc_drop_twin()
 
         if bool(self.evc_fixed_y_var.get()):
-            _ylim = self._evc_global_ylim(param, plotted_types,
-                                          norm=norm if norm[0] == "relative" else None)
-            if _ylim is not None:
-                self.evc_ax.set_ylim(*_ylim)
+            for ax in (self.evc_ax, self.evc_ax2):
+                if ax is None:
+                    continue
+                lims = [self._evc_global_ylim(p, plotted_types,
+                                              norm=norm if norm[0] == "relative" else None)
+                        for p in drawn_params if ax_of[p] is ax]
+                lims = [l for l in lims if l is not None]
+                if lims:
+                    ax.set_ylim(min(l[0] for l in lims), max(l[1] for l in lims))
 
-        # Legend: one entry per anion (merged), or one entry per experiment
-        if by_anion:
-            handles, labels = self.evc_ax.get_legend_handles_labels()
-        elif bool(self.evc_legend_by_anion_var.get()):
+        # Legend: one entry per anion (merged), or one entry per line
+        axes = [a for a in (self.evc_ax, self.evc_ax2) if a is not None]
+        if by_anion or not bool(self.evc_legend_by_anion_var.get()):
+            handles, labels = [], []
+            for a in axes:
+                h, l = a.get_legend_handles_labels()
+                handles += h
+                labels += l
+        else:
             handles = [
                 Line2D([0], [0], color=color_map.get(a, "C0"), label=(a if a else "Unknown"))
                 for a in sorted(plotted_anions)
             ]
+            if multi:
+                for k, p in enumerate(params):
+                    if p not in drawn_params:
+                        continue
+                    ls, mk = self.EVC_STYLES[k % len(self.EVC_STYLES)]
+                    side = " (right axis)" if ax_of[p] is not self.evc_ax else ""
+                    handles.append(Line2D([0], [0], color="0.3", ls=ls, marker=mk, ms=4,
+                                          label=pn.name(p) + side))
             labels = [h.get_label() for h in handles]
-        else:
-            handles, labels = self.evc_ax.get_legend_handles_labels()
 
         self._evc_legend_hl = (handles, labels)
 
@@ -2341,14 +2538,14 @@ class CVExplorer(tk.Tk):
         self._evc_last_auto_title = auto_title
 
         self.evc_ax.grid(True, alpha=0.25)
-        
+
         self.evc_canvas.draw_idle()
 
         self._apply_styles_all()
 
     def plot_scatter(self):
-        x_param = self.sc_x_cb.get()
-        y_param = self.sc_y_cb.get()
+        x_param = pn.cb_get(self.sc_x_cb)
+        y_param = pn.cb_get(self.sc_y_cb)
         if not x_param or not y_param:
             self._note("showwarning", "Select parameters", "Choose X and Y parameters.")
             return
@@ -2494,7 +2691,7 @@ class CVExplorer(tk.Tk):
                                linewidths=1.0, zorder=1)
 
         # Titles/labels via your auto system
-        self._auto["sc"]["title"] = f"Scatter: {y_param} vs {x_param}"
+        self._auto["sc"]["title"] = f"{pn.name(y_param)} vs {pn.name(x_param)}"
         self._auto["sc"]["xlabel"] = self._norm_ylabel(x_param, *norm)
         self._auto["sc"]["ylabel"] = self._norm_ylabel(y_param, *norm)
 
@@ -2577,14 +2774,14 @@ class CVExplorer(tk.Tk):
         self._schedule_plot("sc")
 
     def _sc_clear_excluded(self):
-        pair = (self.sc_x_cb.get(), self.sc_y_cb.get(), self.sc_mode.get())
+        pair = (pn.cb_get(self.sc_x_cb), pn.cb_get(self.sc_y_cb), self.sc_mode.get())
         self._sc_excluded = {k for k in self._sc_excluded if k[:3] != pair}
         self._schedule_plot("sc")
 
     def _sc_update_excluded_label(self):
         if not hasattr(self, "sc_exc_lbl"):
             return
-        pair = (self.sc_x_cb.get(), self.sc_y_cb.get(), self.sc_mode.get())
+        pair = (pn.cb_get(self.sc_x_cb), pn.cb_get(self.sc_y_cb), self.sc_mode.get())
         n = sum(1 for k in self._sc_excluded if k[:3] == pair)
         self.sc_exc_lbl.config(text=f"{n} excluded" if n else "none")
 
@@ -2668,8 +2865,8 @@ class CVExplorer(tk.Tk):
         cols = list(corr_raw.columns)
         self.corr_ax.set_xticks(range(len(cols)))
         self.corr_ax.set_yticks(range(len(cols)))
-        self.corr_ax.set_xticklabels(cols, rotation=90, fontsize=7)
-        self.corr_ax.set_yticklabels(cols, fontsize=7)
+        self.corr_ax.set_xticklabels([pn.name(c) for c in cols], rotation=90, fontsize=7)
+        self.corr_ax.set_yticklabels([pn.name(c) for c in cols], fontsize=7)
 
         self._auto["corr"]["title"] = (self._corr_last_title or "Correlation Matrix")
         self._auto["corr"]["xlabel"] = ""
@@ -2695,9 +2892,9 @@ class CVExplorer(tk.Tk):
 
             for absr, r, a, b in pairs[:500]:
                 if use_abs:
-                    self.corr_pairs_lb.insert(tk.END, f"{a} ↔ {b}   r={r:+.3f}  |r|={absr:.3f}")
+                    self.corr_pairs_lb.insert(tk.END, f"{pn.name(a)} ↔ {pn.name(b)}   r={r:+.3f}  |r|={absr:.3f}")
                 else:
-                    self.corr_pairs_lb.insert(tk.END, f"{a} ↔ {b}   r={r:+.3f}")
+                    self.corr_pairs_lb.insert(tk.END, f"{pn.name(a)} ↔ {pn.name(b)}   r={r:+.3f}")
 
         self._apply_styles_all()
 
@@ -2786,7 +2983,7 @@ class CVExplorer(tk.Tk):
 
     # ========== SECTION 14: TARGET CORRELATIONS ==========
     def plot_target_correlations(self):
-        target = self.tcorr_target_cb.get().strip() if hasattr(self, "tcorr_target_cb") else ""
+        target = pn.cb_get(self.tcorr_target_cb).strip() if hasattr(self, "tcorr_target_cb") else ""
         if not target:
             self._note("showwarning", "No target", "Choose a target parameter.")
             return
@@ -2878,7 +3075,7 @@ class CVExplorer(tk.Tk):
 
         self._tcorr_last_series = s
         mode_short = "all cycles" if "all cycles" in mode.lower() else "per experiment"
-        self._tcorr_last_title = f"Correlation with {target} ({method}, {mode_short})"
+        self._tcorr_last_title = f"Correlation with {pn.name(target)} ({method}, {mode_short})"
         self._tcorr_render_last()
 
     def _tcorr_render_last(self):
@@ -2911,13 +3108,13 @@ class CVExplorer(tk.Tk):
         if hasattr(self, "tcorr_lb"):
             self.tcorr_lb.delete(0, tk.END)
             for name, r in list(s.items())[:500]:
-                self.tcorr_lb.insert(tk.END, f"{name}: r={r:+.3f}  |r|={abs(r):.3f}")
+                self.tcorr_lb.insert(tk.END, f"{pn.name(name)}: r={r:+.3f}  |r|={abs(r):.3f}")
 
         self.tcorr_ax.clear()
         y = np.arange(len(s_plot))
         self.tcorr_ax.barh(y, s_plot.values)
         self.tcorr_ax.set_yticks(y)
-        self.tcorr_ax.set_yticklabels(list(s_plot.index), fontsize=8)
+        self.tcorr_ax.set_yticklabels([pn.name(c) for c in s_plot.index], fontsize=8)
         self.tcorr_ax.invert_yaxis()
 
         self._auto["tcorr"]["title"] = self._tcorr_last_title + (f", |r| ≥ {minabs:.2f}" if minabs > 0 else "")
