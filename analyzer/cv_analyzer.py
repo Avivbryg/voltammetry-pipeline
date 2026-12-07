@@ -3212,7 +3212,10 @@ class MetricsDialog(tk.Toplevel):
                                        width=22, values=self.app.metric_preset_names())
         self.preset_box.pack(side='left', padx=(4, 8))
         self.preset_box.bind('<<ComboboxSelected>>', self._on_preset)
-        tk.Button(top, text="Save as preset…", command=self._save_preset).pack(side='left')
+        self.btn_save = tk.Button(top, text="Save", command=self._save_current)
+        self.btn_save.pack(side='left')
+        tk.Button(top, text="Save as preset…", command=self._save_preset).pack(side='left',
+                                                                               padx=(4, 0))
         self.btn_delete = tk.Button(top, text="Delete preset", command=self._delete_preset)
         self.btn_delete.pack(side='left', padx=(4, 0))
         self.total_label = tk.Label(top, text="", font=('TkDefaultFont', 10, 'bold'))
@@ -3516,6 +3519,7 @@ class MetricsDialog(tk.Toplevel):
                                      f"{nd} setting(s) differ between OER and UOR"))
         self.btn_delete.config(state='disabled' if self.preset_name in mf.BUILTIN_PRESETS
                                else 'normal')
+        self.btn_save.config(state='disabled')
         if errors:
             first = next(iter(errors.values()))
             more = f"   (+{len(errors) - 1} more)" if len(errors) > 1 else ''
@@ -3527,6 +3531,9 @@ class MetricsDialog(tk.Toplevel):
         ref = self.app.metric_preset_selection(self.preset_name)
         mod = ' (modified)' if ref is None or not mf.same_selection(ref, sel) else ''
         self.status.config(text=f"Preset: {self.preset_name}{mod}", fg=self.GREY)
+        # Save writes over the preset in use: a user preset with changes
+        self.btn_save.config(state='normal' if mod and ref is not None
+                             and self.preset_name not in mf.BUILTIN_PRESETS else 'disabled')
         self.total_label.config(text=f"{n} columns in total", fg=self.OK if n else self.ERR)
         self.btn_apply.config(state='normal' if n else 'disabled')
 
@@ -3826,6 +3833,19 @@ class MetricsDialog(tk.Toplevel):
         self.preset_var.set(name)
         self._changed()
 
+    def _save_current(self):
+        """Write the panel's selection over the user preset in use."""
+        name = self.preset_name
+        if name in mf.BUILTIN_PRESETS or name not in self.app.user_metric_presets():
+            return
+        sel, errors = self._read()
+        if errors:
+            messagebox.showerror("Metrics", next(iter(errors.values())), parent=self)
+            return
+        self.app.save_metric_preset(name, sel)
+        self._changed()
+        self.status.config(text=f"Preset: {name} (saved)", fg=self.GREY)
+
     def _delete_preset(self):
         name = self.preset_name
         if name in mf.BUILTIN_PRESETS:
@@ -3982,12 +4002,15 @@ class ShowWindow(tk.Toplevel):
         self.tcol_box = ttk.Combobox(cr, textvariable=self.tcol_var, state='readonly', width=28)
         self.tcol_box.pack(side='left', padx=(4, 0))
         self.tcol_box.bind('<<ComboboxSelected>>', lambda e: self._trend_draw())
+        tk.Button(cr, text="Enlarge", command=self._trend_enlarge).pack(side='right')
         # right, bottom: values against cycle number
         self.tfig = Figure(figsize=(5, 5), dpi=90)
         self.tcanvas = FigureCanvasTkAgg(self.tfig, right)
         self.tcanvas.get_tk_widget().pack(fill='both', expand=True)
-        self.tcanvas.mpl_connect('button_press_event', self._trend_click)
+        self.tcanvas.mpl_connect('button_press_event',
+                                 lambda e: self._trend_click(e, self._drawn))
         self._drawn = []
+        self._big = None     # the enlarged trend window, when open
 
         self._data = collections.OrderedDict()   # path -> (cycles {c: (E, I, t)}, ocv)
         self._keys = {}                          # path -> sorted cycle numbers
@@ -4299,6 +4322,9 @@ class ShowWindow(tk.Toplevel):
                 sv.trace_remove('write', tid)
             except Exception:
                 pass
+        if getattr(self, '_big', None) is not None:
+            self._big['win'].destroy()
+            self._big = None
         if getattr(self, '_auto_job', None) is not None:
             self.after_cancel(self._auto_job)
         self._gen += 1                 # stops the background work
@@ -4740,13 +4766,42 @@ class ShowWindow(tk.Toplevel):
                  if n_all > self.TREND_MAX else "Values against cycle")
         self._drawn = metric_show.draw_trend(self.tfig, series, cur, title)
         self.tcanvas.draw()
+        if self._big is not None:
+            b = self._big
+            b['drawn'] = metric_show.draw_trend(b['fig'], series, cur, title)
+            b['canvas'].draw()
 
-    def _trend_click(self, event):
-        """Click on the trend plot: show the nearest point's experiment and cycle."""
-        if event.x is None or not self._drawn:
+    def _trend_enlarge(self):
+        """The trend plot in its own window, large and with zoom / pan. It
+        follows the Show window (experiments, column, cycle) until closed."""
+        if self._big is not None:
+            self._big['win'].lift()
             return
+        win = tk.Toplevel(self)
+        win.title(f"Values against cycle - {self.fam.label}: {self.var.label}")
+        win.geometry('1100x750')
+        fig = Figure(figsize=(10, 7), dpi=90)
+        canvas = FigureCanvasTkAgg(fig, win)
+        NavigationToolbar2Tk(canvas, win).update()
+        canvas.get_tk_widget().pack(fill='both', expand=True)
+        self._big = b = dict(win=win, fig=fig, canvas=canvas, drawn=[])
+        canvas.mpl_connect('button_press_event', lambda e: self._trend_click(e, b['drawn']))
+
+        def closed():
+            self._big = None
+            win.destroy()
+        win.protocol('WM_DELETE_WINDOW', closed)
+        self._trend_draw()
+
+    def _trend_click(self, event, drawn):
+        """Click on a trend plot: show the nearest point's experiment and cycle."""
+        if event.x is None or not drawn:
+            return
+        tb = getattr(event.canvas, 'toolbar', None)
+        if tb is not None and tb.mode:
+            return            # zooming or panning
         best = None
-        for line, s in self._drawn:
+        for line, s in drawn:
             xy = line.get_xydata()
             ok = np.all(np.isfinite(xy), axis=1)
             if not ok.any():
