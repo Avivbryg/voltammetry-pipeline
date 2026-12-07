@@ -59,10 +59,10 @@ EXPLAIN = {
         "interpolated between the two nearest points, and their difference. Blank if the scan "
         "does not reach that potential.",
     ('ptrack', 'fixed'):
-        "The anodic peak is followed by the current of the rising branch at the anodic peak "
-        "potential, the cathodic peak by the current of the falling branch at the cathodic "
-        "peak potential. The potentials are the same in every cycle (right: the values "
-        "against cycle show how the current at that place changes).",
+        "The cathodic (reduction) peak, followed by the current of the falling branch at two "
+        "set potentials: that of the gamma-NiOOH peak (dashed) and that of the beta-NiOOH peak "
+        "(dotted). The potentials are the same in every cycle, so the values against cycle "
+        "show how the current moves from one to the other.",
     ('ptrack', 'learned'):
         "Only the cathodic (reduction) peak. Learned from the whole file: its potential around "
         "cycle X (the mean over X - k ... X + k) is the gamma peak, its potential at the end "
@@ -674,11 +674,18 @@ def _fixedE(fig, ctx, v, curve, values):
 
 # ---------------------------------------------------------------- peak tracking
 
-def _ptrack_learned(fig, ctx, v, curve, values):
+def _ptrack_learned(fig, ctx, v, curve, values, fixed=False):
     c = ctx.curve(curve)
     ax0, ax1 = fig.add_subplot(1, 2, 1), fig.add_subplot(1, 2, 2)
     _full(ax0, c, 'Whole cycle')
-    lr = (ctx.learned.get('ptrack') or {}).get(curve) or {}
+    if fixed:       # the set potentials, drawn the same way
+        lr = {ph: float(v.params[f'E_{ph}']) for ph in mf.TRACK_PHASES}
+        values = dict(values)
+        for ph in mf.TRACK_PHASES:
+            values[f'track_E_{ph}_{curve}'] = lr[ph]
+            values[f'track_Ic_{ph}_{curve}'] = values.get(f'track_fix_Ic_{ph}_{curve}', np.nan)
+    else:
+        lr = (ctx.learned.get('ptrack') or {}).get(curve) or {}
     used = lr.get('used') or {}
     Es = [lr.get(ph, np.nan) for ph in mf.TRACK_PHASES]
     fin = [e for e in Es if np.isfinite(e)]
@@ -699,6 +706,8 @@ def _ptrack_learned(fig, ctx, v, curve, values):
             if np.isfinite(val):
                 ax1.plot([Et], [val], 's', color=col, ms=8, mfc=mfc, mew=1.5)
         ax1.plot([], [], color=col, ls=ls, label=f'{name} {_fmt(Et, "V")}: Ic {_fmt(val, "mA")}')
+        if fixed:
+            continue
         cyc = sorted(used.get(ph) or [])
         span = (f"cycles {cyc[0]}-{cyc[-1]} ({len(cyc)} with the peak)" if len(cyc) > 1 else
                 f"cycle {cyc[0]}" if cyc else "no cycle with the peak")
@@ -714,33 +723,17 @@ def _ptrack_learned(fig, ctx, v, curve, values):
     return lines
 
 
+def trend_columns(cols):
+    """The columns the values-against-cycle plot shows: not the learned
+    potentials, which are the same in every cycle of a file."""
+    out = [c for c in cols if not c.startswith('track_E_')]
+    return out or list(cols)
+
+
 def _ptrack(fig, ctx, v, curve, values):
     if v.key == 'learned':
         return _ptrack_learned(fig, ctx, v, curve, values)
-    c = ctx.curve(curve)
-    ax = fig.add_subplot(1, 1, 1)
-    _full(ax, c, None)
-    Ef, If = _branch(c, 'fwd')
-    Eb, Ib = _branch(c, 'bwd')
-    ax.plot(Ef, If, color='#c0392b', lw=1.2, label='rising branch')
-    ax.plot(Eb, Ib, color=LINE, lw=1.2, label='falling branch')
-    lines = []
-    for name, col, mk, what in (('E_anodic', '#c0392b', 'o', 'Ia'), ('E_cathodic', LINE, 's', 'Ic')):
-        Et = float(v.params[name])
-        val = values.get(f'track_{what}_{curve}', np.nan)
-        ax.axvline(Et, color=col, lw=0.9, ls='--')
-        if np.isfinite(val):
-            ax.plot([Et], [val], mk, color=col, ms=7)
-        ax.plot([], [], color=col, ls='--', label=f'{what} at {Et:g} V: {_fmt(val, "mA")}')
-        if not np.isfinite(val):
-            lines.append(f"{what}: blank, the scan reaches {np.nanmin(c.E):.3f}-"
-                         f"{np.nanmax(c.E):.3f} V.")
-    aE, _, cE, _ = ctx.peaks(curve)
-    if np.isfinite(aE) or np.isfinite(cE):
-        lines.append(f"In this cycle the peak search finds Epa {_fmt(aE, 'V')}, "
-                     f"Epc {_fmt(cE, 'V')}.")
-    ax.legend(fontsize=8, loc='upper left')
-    return lines
+    return _ptrack_learned(fig, ctx, v, curve, values, fixed=True)
 
 
 # ---------------------------------------------------------------- junction

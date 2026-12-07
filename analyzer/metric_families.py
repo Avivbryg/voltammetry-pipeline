@@ -1170,10 +1170,9 @@ FIXED_E = MetricFamily(
 # A peak is followed by the current at a fixed potential: unlike the peak
 # search, the potential does not move from cycle to cycle, so the column
 # follows the current at the peak's place even when the peak shifts or
-# fades. 'fixed': the anodic peak by the forward current at one set
-# potential, the cathodic peak by the backward current at another.
-# 'learned': only the cathodic (reduction) peak, at two potentials taken
-# from the file: the reduction peak of gamma-NiOOH around cycle X (default
+# fades. Only the cathodic (reduction) peak, at two potentials: that of
+# gamma-NiOOH and that of beta-NiOOH. 'fixed': both potentials set by hand.
+# 'learned': both taken from the file: the reduction peak of gamma-NiOOH around cycle X (default
 # 100, the mean over X +/- k cycles) and that of beta-NiOOH at the end of
 # the file (the mean over the last 2k+1 cycles that have the peak); every
 # cycle gives the backward current at both, so the shift from the gamma to
@@ -1181,7 +1180,7 @@ FIXED_E = MetricFamily(
 # runs once per file before the cycles (cv_core.learned_for_file) and
 # reaches the cycles through CycleContext.learned.
 
-TRACK_E = {'E_anodic': 1.42, 'E_cathodic': 1.33}
+TRACK_E = {'E_gamma': 1.30, 'E_beta': 1.35}
 TRACK_LEARN = {'ref_cycle': 100, 'pm': 2}
 TRACK_LAST_SPARE = 5   # earlier cycles to fall back on when the last ones have no peak
 TRACK_PHASES = ('gamma', 'beta')
@@ -1191,7 +1190,7 @@ def _track_columns(v, curve):
     if v.key == 'learned':
         return ([f'track_E_{ph}_{curve}' for ph in TRACK_PHASES]
                 + [f'track_Ic_{ph}_{curve}' for ph in TRACK_PHASES])
-    return [f'track_Ia_{curve}', f'track_Ic_{curve}']
+    return [f'track_fix_Ic_{ph}_{curve}' for ph in TRACK_PHASES]
 
 
 def track_learning_params(selection):
@@ -1262,27 +1261,28 @@ def _track_compute(ctx, v, curve):
             out[f'track_Ic_{ph}_{curve}'] = (track_currents(c.E, c.I, np.inf, ec)[1]
                                             if np.isfinite(ec) else np.nan)
         return out
-    ia, ic = track_currents(c.E, c.I, v.params['E_anodic'], v.params['E_cathodic'])
-    return {f'track_Ia_{curve}': ia, f'track_Ic_{curve}': ic}
+    return {f'track_fix_Ic_{ph}_{curve}': track_currents(c.E, c.I, np.inf,
+                                                          v.params[f'E_{ph}'])[1]
+            for ph in TRACK_PHASES}
 
 
 PEAK_TRACK = MetricFamily(
     key='ptrack', label='Peak tracking at set potentials',
-    description='Follows a peak through the cycles by the current at its potential, which '
-                'stays the same in every cycle, so the columns show how the current at that '
-                'place changes. Set potentials (anodic and cathodic peak), or learned from the '
-                'file: the cathodic peak of gamma-NiOOH around cycle X and of beta-NiOOH at '
-                'the end.',
+    description='Follows the cathodic (reduction) peak through the cycles by the backward '
+                'current at the potential of the gamma-NiOOH and of the beta-NiOOH peak, which '
+                'stay the same in every cycle, so the columns show how the current moves from '
+                'one to the other. Set potentials, or learned from the file (gamma around '
+                'cycle X, beta at the end).',
     curves=('raw', 'corr'),
     variants=[Variant('fixed', 'Set potentials',
                       params=dict(TRACK_E),
                       param_spec={
-                          'E_anodic': ParamSpec(
-                              'Anodic peak potential (V vs RHE)', 'number',
-                              help='Forward-sweep current here: column track_Ia.'),
-                          'E_cathodic': ParamSpec(
-                              'Cathodic peak potential (V vs RHE)', 'number',
-                              help='Backward-sweep current here: column track_Ic.')}),
+                          'E_gamma': ParamSpec(
+                              'gamma cathodic peak potential (V vs RHE)', 'number',
+                              help='Backward-sweep current here: column track_fix_Ic_gamma.'),
+                          'E_beta': ParamSpec(
+                              'beta cathodic peak potential (V vs RHE)', 'number',
+                              help='Backward-sweep current here: column track_fix_Ic_beta.')}),
               Variant('learned', 'Learned cathodic peaks: gamma and beta',
                       default_on=False, params=dict(TRACK_LEARN),
                       param_spec={

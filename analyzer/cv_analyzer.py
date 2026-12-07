@@ -2987,16 +2987,15 @@ PARAM_HELP = [
      "הנגזרות."),
 
     ('section', "Peak tracking at set potentials (Metrics…)", "מעקב פיקים בפוטנציאלים קבועים (Metrics…)"),
-    ('track_Ia_raw, track_Ic_raw  (and _corr)',
-     "The anodic peak followed by the forward-sweep current at the anodic peak potential, "
-     "the cathodic peak by the backward-sweep current at the cathodic peak potential. The "
+    ('track_fix_Ic_gamma_raw, track_fix_Ic_beta_raw  (and _corr)',
+     "The cathodic (reduction) peak followed by the backward-sweep current at two set "
+     "potentials: that of the gamma-NiOOH peak and that of the beta-NiOOH peak. The "
      "potentials are set under Metrics… (separately for OER and UOR) and stay the same in "
-     "every cycle, so the columns show how the current at the peak's place changes, also "
-     "when the peak shifts or fades. Off in the Default preset.",
-     "הפיק האנודי נעקב לפי הזרם בסריקה קדימה בפוטנציאל הפיק האנודי, והקתודי לפי הזרם בסריקה "
-     "אחורה בפוטנציאל הפיק הקתודי. הפוטנציאלים נקבעים ב-Metrics… (בנפרד ל-OER ול-UOR) וזהים "
-     "בכל מחזור, כך שהעמודות מראות איך משתנה הזרם במקום הפיק, גם כשהפיק זז או דועך. כבוי "
-     "ב-preset ‏Default."),
+     "every cycle, so the columns show how the current moves from one peak to the other. "
+     "Off in the Default preset.",
+     "פיק החיזור הקתודי נעקב לפי הזרם בסריקה אחורה בשני פוטנציאלים קבועים: של פיק גאמה ושל "
+     "פיק בטא. הפוטנציאלים נקבעים ב-Metrics… (בנפרד ל-OER ול-UOR) וזהים בכל מחזור, כך "
+     "שהעמודות מראות איך הזרם עובר מפיק אחד לשני. כבוי ב-preset ‏Default."),
 
     ('track_E_gamma_raw, track_E_beta_raw; track_Ic_gamma_raw, track_Ic_beta_raw',
      "Learned peak tracking, cathodic peak only. The reduction peak potential around cycle X "
@@ -4658,9 +4657,10 @@ class ShowWindow(tk.Toplevel):
                 self.tree.item(p, values=('…', '', '', ''), tags=())
             self._update_cycle_choices()       # the UOR names may have changed
             self._regroup(st['sel'])
-            self.tcol_box.config(values=st['cols'])
-            if self.tcol_var.get() not in st['cols']:
-                self.tcol_var.set(st['cols'][0])
+            tcols = metric_show.trend_columns(st['cols'])
+            self.tcol_box.config(values=tcols)
+            if self.tcol_var.get() not in tcols:
+                self.tcol_var.set(tcols[0])
         path = self.draw_path
         g = self._group(path)
         fam, var, curve = st['fam'][g], st['var'][g], st['curve']
@@ -4800,7 +4800,7 @@ class ShowWindow(tk.Toplevel):
         several = len(selected) > 1
         for p in selected:
             done = [c for c in self._spread(p, self.TREND_MAX) if (p, c) in self._cache]
-            mine = self._state['cols_g'][self._group(p)]
+            mine = metric_show.trend_columns(self._state['cols_g'][self._group(p)])
             cols = ([self.tcol_var.get()] if several else mine)
             for col in cols:
                 if col not in mine:

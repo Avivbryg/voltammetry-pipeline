@@ -145,9 +145,10 @@ carry the setting, e.g. `onset_p10_raw`, `onset_k5_raw`, `onset_abs0p5mA_raw`.
   defined separately from the onset of the redox peak.
 
 **Peak tracking at set potentials** (`ptrack`)
-- *fixed*: forward current at a set anodic peak potential (`track_Ia_*`)
-  and backward current at a set cathodic peak potential (`track_Ic_*`),
-  raw and corr. The potentials are the same in every cycle.
+- Cathodic (reduction) peak only, at the potential of the gamma-NiOOH and
+  of the beta-NiOOH peak.
+- *fixed*: both potentials set (`E_gamma`, `E_beta`); backward current
+  there, `track_fix_Ic_gamma_*`, `track_fix_Ic_beta_*`, raw and corr.
 - *learned*: cathodic peak only, potentials from the file. The mean
   cathodic peak potential (Peaks cathodic window) of cycles X ± k
   (`ref_cycle` default 100, `pm` k default 2) is the gamma-NiOOH reduction

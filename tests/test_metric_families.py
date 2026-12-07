@@ -721,7 +721,12 @@ def test_peak_tracking_currents():
     sel = mf.default_selection()
     assert not sel['families']['ptrack']['on']
     fam = mf.FAMILY_BY_KEY['ptrack']
-    assert fam.columns(fam.variants[0], 'corr') == ['track_Ia_corr', 'track_Ic_corr']
+    assert fam.columns(fam.variants[0], 'corr') == ['track_fix_Ic_gamma_corr',
+                                                    'track_fix_Ic_beta_corr']
+    v = mf.Variant('fixed', '', params={'E_gamma': 1.33, 'E_beta': 0.5})
+    ctx = mf.CycleContext(file='f', cycle=1, curves={'raw': mf.Curve(E=E, I=I, t=np.arange(E.size))})
+    out = fam.compute(ctx, v, 'raw')
+    assert abs(out['track_fix_Ic_gamma_raw'] + 0.3) < 1e-9 and np.isnan(out['track_fix_Ic_beta_raw'])
 
 
 
@@ -754,7 +759,7 @@ def test_learned_track_on_a_file():
     fam['variants']['learned']['on'] = True
     fam['variants']['learned']['params'].update(ref_cycle=2, pm=0)
     res = cv_core.analyze_file(path, cv_core.default_settings(), sel)
-    assert 'track_Ia_raw' not in res['columns'] and 'track_E_gamma_raw' in res['columns']
+    assert 'track_fix_Ic_gamma_raw' not in res['columns'] and 'track_E_gamma_raw' in res['columns']
     rows = {r['cycle']: r for r in res['rows']}
     last = max(rows)
     # gamma: the cathodic peak of cycle 2; beta: of the last cycle; the same in every row
