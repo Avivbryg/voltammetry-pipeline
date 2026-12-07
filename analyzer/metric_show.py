@@ -17,8 +17,8 @@ import numpy as np
 import metric_families as mf
 
 # families that can be drawn (the quality checks are not a quantity of the curve)
-SUPPORTED = ('peaks', 'charge', 'onset', 'fixedE', 'junction', 'capacitive', 'integration',
-             'activity')
+SUPPORTED = ('peaks', 'charge', 'onset', 'fixedE', 'ptrack', 'junction', 'capacitive',
+             'integration', 'activity')
 
 GREY = '#b8b8b8'
 LINE = '#1f5fa8'      # the branch the variant works on
@@ -58,6 +58,22 @@ EXPLAIN = {
         "At each set potential, the current of the rising and of the falling branch, "
         "interpolated between the two nearest points, and their difference. Blank if the scan "
         "does not reach that potential.",
+    ('ptrack', 'fixed'):
+        "The cathodic (reduction) peak, followed by the current of the falling branch at two "
+        "set potentials: that of the gamma-NiOOH peak (dashed) and that of the beta-NiOOH peak "
+        "(dotted). The potentials are the same in every cycle, so the values against cycle "
+        "show how the current moves from one to the other.",
+    ('ptrack', 'learned'):
+        "Only the cathodic (reduction) peak. Learned from the whole file: its potential around "
+        "cycle X (the mean over X - k ... X + k) is the gamma peak, its potential at the end "
+        "of the file (the mean over the last 2k + 1 cycles with the peak) the beta peak. Every "
+        "cycle gives the current of the falling branch at both potentials (dashed: gamma, "
+        "dotted: beta), so the shift from gamma to beta can be followed.",
+    ('onset', 'capline'):
+        "A straight line is fitted to the rising branch in the capacitive window (no "
+        "faradaic current) and extended under the rise. The onset is the first potential "
+        "where the current is above that line by the set current (dashed lines), for the "
+        "set number of points in a row.",
     ('junction', 'range'):
         "Inside the search range, the potential where the rising and the falling branch meet "
         "(their currents are equal), with the current of each branch there.",
@@ -197,7 +213,8 @@ def _onset(fig, ctx, v, curve, values):
     ax0.axvspan(lo, hi, color=WIN, zorder=0, label='onset window')
 
     # detail: the rising branch, from the baseline window (if any) to the top of the window
-    bw = v.params.get('baseline_window')
+    bw = (list(mf.capline_window(ctx, v)) if key == 'capline'
+          else v.params.get('baseline_window'))
     d_lo = min(lo, bw[0]) if bw else lo
     Ef, If = mf.forward_window(c.E, c.I, d_lo, hi)
     Ew, Iw = mf.forward_window(c.E, c.I, lo, hi)
@@ -299,6 +316,38 @@ def _onset(fig, ctx, v, curve, values):
                     lines.append("Blank: the tangent is not steeper than the baseline, or the "
                                  "lines cross above the steepest point.")
         _ylim_around(ax1, If)
+
+    elif key == 'capline':
+        a, b, sd, n = mf._baseline(ctx, curve, tuple(bw))
+        ax1.axvspan(bw[0], bw[1], color='#e3f1e8', zorder=0, label='capacitive window')
+        ax0.axvspan(bw[0], bw[1], color='#e3f1e8', zorder=0)
+        if np.isfinite(a):
+            xs = np.array([d_lo, hi])
+            ax1.plot(xs, a * xs + b, color=BASE, lw=1.2, label='capacitive line')
+            lines.append(f"Capacitive line: I = {a:.4g}*E + {b:.4g} mA from {n} points.")
+            for j, x in enumerate(v.params['thresholds_mA']):
+                col = COLORS[j % len(COLORS)]
+                xs2 = np.array([lo, hi])
+                ax1.plot(xs2, a * xs2 + b + x, color=col, lw=0.8, ls='--')
+                e = values.get(f'onset_cap{mf._ekey(x)}mA_{curve}', np.nan)
+                if np.isfinite(e):
+                    ax1.plot([e], [a * e + b + x], 'o', color=col,
+                             label=f'+{x:g} mA: {e:.3f} V')
+                    _mark_v(ax0, e, col)
+                else:
+                    _blank(ax1, col, f'+{x:g} mA',
+                           _why_blank(Iw - (a * Ew + b), x) if Ew.size else '')
+        else:
+            lines.append("Capacitive line: too few points in the capacitive window.")
+        xmax = max([float(x) for x in v.params['thresholds_mA']] or [0])
+        if np.isfinite(a) and xmax > 0:
+            # zoomed on the line and the thresholds: the rise leaves through the top
+            yl = a * np.array([d_lo, hi]) + b
+            ax1.set_ylim(float(yl.min()) - 3 * xmax, float(yl.max()) + 6 * xmax)
+            lines.append("Right: zoomed on the line and the thresholds (zoom out with the "
+                         "toolbar to see the whole rise).")
+        else:
+            _ylim_around(ax1, If)
 
     elif key == 'dmax':
         if Ew.size >= 5:
@@ -623,6 +672,70 @@ def _fixedE(fig, ctx, v, curve, values):
     return lines
 
 
+# ---------------------------------------------------------------- peak tracking
+
+def _ptrack_learned(fig, ctx, v, curve, values, fixed=False):
+    c = ctx.curve(curve)
+    ax0, ax1 = fig.add_subplot(1, 2, 1), fig.add_subplot(1, 2, 2)
+    _full(ax0, c, 'Whole cycle')
+    if fixed:       # the set potentials, drawn the same way
+        lr = {ph: float(v.params[f'E_{ph}']) for ph in mf.TRACK_PHASES}
+        values = dict(values)
+        for ph in mf.TRACK_PHASES:
+            values[f'track_E_{ph}_{curve}'] = lr[ph]
+            values[f'track_Ic_{ph}_{curve}'] = values.get(f'track_fix_Ic_{ph}_{curve}', np.nan)
+    else:
+        lr = (ctx.learned.get('ptrack') or {}).get(curve) or {}
+    used = lr.get('used') or {}
+    Es = [lr.get(ph, np.nan) for ph in mf.TRACK_PHASES]
+    fin = [e for e in Es if np.isfinite(e)]
+    lo, hi = ((min(fin) - 0.06, max(fin) + 0.06) if fin else tuple(ctx.cath_window))
+    Eb, Ib = mf.branch_window(c.E, c.I, lo, hi, 'backward')
+    ax1.plot(Eb, Ib, color=LINE, lw=1.4, label='falling branch')
+    ax0.axvspan(lo, hi, color=WIN, zorder=0)
+    lines = []
+    if not lr:
+        lines.append("Nothing learned for this file.")
+    for ph, col, ls, mfc, name in (('gamma', '#8e44ad', '--', '#8e44ad', 'gamma'),
+                                   ('beta', '#d35400', ':', 'white', 'beta')):
+        Et = values.get(f'track_E_{ph}_{curve}', np.nan)
+        val = values.get(f'track_Ic_{ph}_{curve}', np.nan)
+        if np.isfinite(Et):
+            for ax in (ax0, ax1):
+                ax.axvline(Et, color=col, lw=1.1, ls=ls)
+            if np.isfinite(val):
+                ax1.plot([Et], [val], 's', color=col, ms=8, mfc=mfc, mew=1.5)
+        ax1.plot([], [], color=col, ls=ls, label=f'{name} {_fmt(Et, "V")}: Ic {_fmt(val, "mA")}')
+        if fixed:
+            continue
+        cyc = sorted(used.get(ph) or [])
+        span = (f"cycles {cyc[0]}-{cyc[-1]} ({len(cyc)} with the peak)" if len(cyc) > 1 else
+                f"cycle {cyc[0]}" if cyc else "no cycle with the peak")
+        lines.append(f"{name}: cathodic peak {_fmt(lr.get(ph), 'V')}, the mean of {span}.")
+    if set(used.get('gamma') or []) & set(used.get('beta') or []):
+        lines.append("The file ends near cycle X: gamma and beta come from the same cycles.")
+    ax1.set_xlabel('E (V vs RHE)')
+    ax1.set_ylabel('I (mA)')
+    ax1.set_title('Falling branch near the two potentials', fontsize=9)
+    _ylim_around(ax1, Ib if Ib.size else [0])
+    ax0.legend(fontsize=7, loc='upper left')
+    ax1.legend(fontsize=8, loc='lower left')
+    return lines
+
+
+def trend_columns(cols):
+    """The columns the values-against-cycle plot shows: not the learned
+    potentials, which are the same in every cycle of a file."""
+    out = [c for c in cols if not c.startswith('track_E_')]
+    return out or list(cols)
+
+
+def _ptrack(fig, ctx, v, curve, values):
+    if v.key == 'learned':
+        return _ptrack_learned(fig, ctx, v, curve, values)
+    return _ptrack_learned(fig, ctx, v, curve, values, fixed=True)
+
+
 # ---------------------------------------------------------------- junction
 
 def _junction(fig, ctx, v, curve, values):
@@ -693,6 +806,7 @@ def _capacitive(fig, ctx, v, curve, values):
 
 
 _DRAW = {'peaks': _peaks, 'charge': _charge, 'onset': _onset, 'fixedE': _fixedE,
+         'ptrack': _ptrack,
          'junction': _junction, 'capacitive': _capacitive, 'integration': _integration,
          'activity': _activity}
 

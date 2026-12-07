@@ -132,6 +132,10 @@ carry the setting, e.g. `onset_p10_raw`, `onset_k5_raw`, `onset_abs0p5mA_raw`.
   current (e.g. 0.1, 0.5, 1 mA). Simple and comparable between samples.
 - *Threshold above baseline*: fit a line to a pre-peak window, onset = first
   E where I − baseline > n·σ of the baseline residuals.
+- *Absolute current above the capacitive line*: fit a line to the forward
+  scan in the capacitive window (empty = the window of Capacitive current),
+  onset = first E where I − line ≥ a set current (mA). Columns
+  `onset_cap<x>mA_raw`.
 - *Tangent intersection*: intersection of the baseline line with the tangent
   at the steepest point of the rising edge (max dI/dE). The textbook
   definition.
@@ -139,6 +143,23 @@ carry the setting, e.g. `onset_p10_raw`, `onset_k5_raw`, `onset_abs0p5mA_raw`.
 - Option for all onset variants: anodic window (the Ni²⁺/Ni³⁺ peak, as
   today) or a separate OER/UOR window, so the onset of catalysis can be
   defined separately from the onset of the redox peak.
+
+**Peak tracking at set potentials** (`ptrack`)
+- Cathodic (reduction) peak only, at the potential of the gamma-NiOOH and
+  of the beta-NiOOH peak.
+- *fixed*: both potentials set (`E_gamma`, `E_beta`); backward current
+  there, `track_fix_Ic_gamma_*`, `track_fix_Ic_beta_*`, raw and corr.
+- *learned*: cathodic peak only, potentials from the file. The mean
+  cathodic peak potential (Peaks cathodic window) of cycles X ± k
+  (`ref_cycle` default 100, `pm` k default 2) is the gamma-NiOOH reduction
+  peak; the mean of the last 2k + 1 cycles that have the peak (a last cycle
+  cut short is skipped) the beta-NiOOH one. Columns `track_E_gamma_*`,
+  `track_E_beta_*` (constant within a file) and `track_Ic_gamma_*`,
+  `track_Ic_beta_*` (backward current there, every cycle). Computed once
+  per file before its cycles (`cv_core.learned_for_file`), passed to the
+  cycles in `CycleContext.learned`; the GUI run, Batch, Test and Show all
+  use the whole file (Show / Test read the needed cycles from the file when
+  the sample does not hold them).
 
 **Peaks (more)**
 - *E½* = (Epa + Epc) / 2: the formal-potential estimate of the couple; often

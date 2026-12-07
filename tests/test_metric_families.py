@@ -699,6 +699,76 @@ def test_words_param():
     assert mf.parse_param(spec, '') == []
 
 
+
+def test_onset_above_capacitive_line():
+    # sloped capacitive line I = 0.01*E, then a faradaic rise from 1.40 V
+    E = np.concatenate([np.linspace(1.0, 1.6, 601), np.linspace(1.6, 1.0, 601)[1:]])
+    I = 0.01 * E + np.where(E > 1.40, 2.0 * (E - 1.40), 0.0)
+    base = mf.fit_baseline(E, I, 1.0, 1.1)
+    assert abs(base[0] - 0.01) < 1e-9
+    res = mf.onset_above_line(E, I, 1.3, 1.6, base, [0.02, 0.1])
+    assert abs(res[0.02] - 1.41) < 2e-3 and abs(res[0.1] - 1.45) < 2e-3
+    # a plain absolute threshold would mix in the sloped capacitive current
+    assert abs(mf.onset_absolute(E, I, 1.3, 1.6, [0.02])[0.02] - 1.41) > 0.005
+
+
+def test_peak_tracking_currents():
+    E = np.concatenate([np.linspace(1.0, 1.6, 601), np.linspace(1.6, 1.0, 601)[1:]])
+    I = np.concatenate([np.full(601, 0.5), np.full(600, -0.3)]) + 0.0 * E
+    ia, ic = mf.track_currents(E, I, 1.42, 1.33)
+    assert abs(ia - 0.5) < 1e-9 and abs(ic + 0.3) < 1e-9
+    assert all(np.isnan(x) for x in mf.track_currents(E, I, 1.7, 0.9))
+    sel = mf.default_selection()
+    assert not sel['families']['ptrack']['on']
+    fam = mf.FAMILY_BY_KEY['ptrack']
+    assert fam.columns(fam.variants[0], 'corr') == ['track_fix_Ic_gamma_corr',
+                                                    'track_fix_Ic_beta_corr']
+    v = mf.Variant('fixed', '', params={'E_gamma': 1.33, 'E_beta': 0.5})
+    ctx = mf.CycleContext(file='f', cycle=1, curves={'raw': mf.Curve(E=E, I=I, t=np.arange(E.size))})
+    out = fam.compute(ctx, v, 'raw')
+    assert abs(out['track_fix_Ic_gamma_raw'] + 0.3) < 1e-9 and np.isnan(out['track_fix_Ic_beta_raw'])
+
+
+
+def test_learned_track_cycles_and_means():
+    ref, last = mf.track_learning_cycles(range(1, 1001), 100, 2)
+    assert ref == [98, 99, 100, 101, 102] and last[-5:] == [996, 997, 998, 999, 1000]
+    assert len(last) == 5 + mf.TRACK_LAST_SPARE
+    assert mf.track_learning_cycles(range(1, 1001), 100, 0)[0] == [100]
+    assert mf.track_learning_cycles(range(1, 51), 100, 2)[0] == []     # ends before X
+    peaks = {99: {'raw': (1.4, 1.30)}, 100: {'raw': (1.4, 1.32)}, 101: {'raw': (1.4, np.nan)},
+             998: {'raw': (1.4, 1.36)}, 999: {'raw': (1.4, 1.38)},
+             1000: {'raw': (1.4, np.nan)}}                               # last cycle cut short
+    lr = mf.learn_track_potentials(peaks, [99, 100, 101], [997, 998, 999, 1000], 1)['raw']
+    assert abs(lr['gamma'] - 1.31) < 1e-12 and lr['used']['gamma'] == [99, 100]
+    assert abs(lr['beta'] - 1.37) < 1e-12 and lr['used']['beta'] == [998, 999]
+    assert np.isnan(mf.learn_track_potentials(peaks, [], [999], 0)['raw']['gamma'])
+    spec = mf.PEAK_TRACK.variants[1].param_spec['pm']
+    assert mf.parse_param(spec, '0') == 0
+
+
+def test_learned_track_on_a_file():
+    import cv_core
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'sample_data',
+                        'ACT_A_10001_Nitrate_sample.mpt')
+    sel = mf.default_selection()
+    fam = sel['families']['ptrack']
+    fam['on'] = True
+    fam['curves'] = ['raw']
+    fam['variants']['fixed']['on'] = False
+    fam['variants']['learned']['on'] = True
+    fam['variants']['learned']['params'].update(ref_cycle=2, pm=0)
+    res = cv_core.analyze_file(path, cv_core.default_settings(), sel)
+    assert 'track_fix_Ic_gamma_raw' not in res['columns'] and 'track_E_gamma_raw' in res['columns']
+    rows = {r['cycle']: r for r in res['rows']}
+    last = max(rows)
+    # gamma: the cathodic peak of cycle 2; beta: of the last cycle; the same in every row
+    assert rows[1]['track_E_gamma_raw'] == rows[2]['cathodic_E_raw'] == rows[last]['track_E_gamma_raw']
+    assert rows[1]['track_E_beta_raw'] == rows[last]['cathodic_E_raw']
+    # cycle 2 at its own cathodic peak potential: the peak current
+    assert abs(rows[2]['track_Ic_gamma_raw'] - rows[2]['cathodic_I_raw']) < 1e-9
+    assert all(np.isfinite(rows[c]['track_Ic_beta_raw']) for c in rows)
+
 if __name__ == '__main__':
     tests = [f for n, f in sorted(globals().items()) if n.startswith('test_')]
     for f in tests:

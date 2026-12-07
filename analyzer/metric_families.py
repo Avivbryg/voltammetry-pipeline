@@ -443,6 +443,23 @@ def onset_absolute(E, I, lo, hi, thresholds_mA, min_run=1):
     return out
 
 
+def onset_above_line(E, I, lo, hi, baseline, thresholds_mA, min_run=1):
+    """{x: first E where I - (a*E + b) >= x mA} on the forward sweep, with
+    (a, b) the straight line `baseline` = (a, b, sigma, n) from fit_baseline
+    (fitted in the non-faradaic, capacitive region)."""
+    a, b = baseline[0], baseline[1]
+    out = {x: np.nan for x in thresholds_mA}
+    if not (np.isfinite(a) and np.isfinite(b)):
+        return out
+    Ew, Iw = forward_window(E, I, lo, hi)
+    if Ew.size < 3:
+        return out
+    excess = Iw - (a * Ew + b)
+    for x in thresholds_mA:
+        out[x] = first_sustained_crossing(Ew, excess, float(x), min_run)
+    return out
+
+
 def onset_above_baseline(E, I, lo, hi, baseline, n_sigmas, min_run=1):
     """{n: first E where I - baseline > n * sigma}. `baseline` = (a, b, sigma, n)
     from fit_baseline."""
@@ -653,6 +670,9 @@ class CycleContext:
     flags: list = field(default_factory=list)
     # the row being built; the quality family reads the other families' values
     row: Optional[dict] = None
+    # what was learned from the whole file before its cycles are analyzed
+    # (see learn_track_potentials): {'ptrack': {curve: {...}}}
+    learned: dict = field(default_factory=dict)
 
     def flag(self, key, subject, detail=''):
         self.flags.append((key, subject, detail))
@@ -716,7 +736,7 @@ class ParamSpec:
 
     kind: 'numbers' (list of floats), 'range' (two floats, low < high),
           'range_auto' (a range, or empty = the program's own window),
-          'number' (one float), 'int' (one whole number >= 1),
+          'number' (one float), 'int' (one whole number >= 1, or >= lo),
           'bool' (yes / no, a checkbox in the panel),
           'choice' (one of `options`, a drop-down in the panel),
           'words' (comma-separated texts, e.g. parts of file names),
@@ -945,6 +965,13 @@ def _baseline(ctx, curve, window):
     return ctx.cache[key]
 
 
+def capline_window(ctx, v):
+    """The capacitive region of the 'capline' onset: its own window, or the
+    window of the capacitive current family."""
+    w = v.params.get('cap_window')
+    return tuple(w) if w else tuple(ctx.cap_window)
+
+
 def _onset_columns(v, curve):
     if v.key == 'percentile':
         return [f'onset_{curve}_E_p{_ekey(p)}' for p in v.params['percentiles']]
@@ -954,6 +981,8 @@ def _onset_columns(v, curve):
         return [f'onset_abs{_ekey(x)}mA_{curve}' for x in v.params['thresholds_mA']]
     if v.key == 'baseline':
         return [f'onset_base{_ekey(n)}sd_{curve}' for n in v.params['n_sigmas']]
+    if v.key == 'capline':
+        return [f'onset_cap{_ekey(x)}mA_{curve}' for x in v.params['thresholds_mA']]
     if v.key == 'tangent':
         return [f'onset_tangent_{curve}']
     if v.key == 'dmax':
@@ -998,6 +1027,19 @@ def _onset_compute(ctx, v, curve):
                     ctx.flag('onset_window', f'onset_base{_ekey(n)}sd_{curve}',
                              f"already above the baseline at {lo:g} V")
         return {f'onset_base{_ekey(n)}sd_{curve}': res[n] for n in ns}
+    if v.key == 'capline':
+        xs = v.params['thresholds_mA']
+        base = _baseline(ctx, curve, capline_window(ctx, v))
+        res = onset_above_line(c.E, c.I, lo, hi, base, xs, min_run=_min_run(ctx, v))
+        Ew, Iw = forward_window(c.E, c.I, lo, hi)
+        a, b = base[0], base[1]
+        if Iw.size and np.isfinite(a) and np.isfinite(b):
+            excess0 = Iw[0] - (a * Ew[0] + b)
+            for x in xs:
+                if np.isnan(res[x]) and excess0 >= float(x):
+                    ctx.flag('onset_window', f'onset_cap{_ekey(x)}mA_{curve}',
+                             f"already {excess0:.3g} mA above the capacitive line at {lo:g} V")
+        return {f'onset_cap{_ekey(x)}mA_{curve}': res[x] for x in xs}
     if v.key == 'tangent':
         base = _baseline(ctx, curve, v.params['baseline_window'])
         return {f'onset_tangent_{curve}':
@@ -1053,6 +1095,22 @@ ONSET = MetricFamily(
                     'baseline_window': _BASELINE_SPEC,
                     'min_run': _MIN_RUN_SPEC,
                     'window': _WINDOW_SPEC}),
+        Variant('capline', 'Absolute current above the capacitive line', default_on=False,
+                params={'thresholds_mA': [0.005, 0.01, 0.02], 'cap_window': None,
+                        'min_run': None, 'window': None},
+                param_spec={
+                    'thresholds_mA': ParamSpec(
+                        'Thresholds above the line (mA)', 'numbers', lo=0,
+                        help='Onset = first E where the current exceeds the capacitive line by '
+                             'this much (an absolute current, not a multiple of the noise). '
+                             'One column per value.'),
+                    'cap_window': ParamSpec(
+                        'Capacitive window (V vs RHE)', 'range_auto',
+                        help='A straight line is fitted to the forward sweep here (no '
+                             'faradaic current) and extended under the rise. Empty = the '
+                             'window of Capacitive current.'),
+                    'min_run': _MIN_RUN_SPEC,
+                    'window': _WINDOW_SPEC}),
         Variant('tangent', 'Tangent intersection', default_on=False,
                 params={'baseline_window': list(BASELINE_WINDOW), 'window': None,
                         'fit_points': 1},
@@ -1105,6 +1163,142 @@ FIXED_E = MetricFamily(
                           help='Three columns per potential: forward, backward, '
                                'forward minus backward. Empty if the scan does not reach it.')})],
     compute=_fixedE_compute, columns=_fixedE_columns)
+
+
+# ---- Peak tracking at set potentials ----
+#
+# A peak is followed by the current at a fixed potential: unlike the peak
+# search, the potential does not move from cycle to cycle, so the column
+# follows the current at the peak's place even when the peak shifts or
+# fades. Only the cathodic (reduction) peak, at two potentials: that of
+# gamma-NiOOH and that of beta-NiOOH. 'fixed': both potentials set by hand.
+# 'learned': both taken from the file: the reduction peak of gamma-NiOOH around cycle X (default
+# 100, the mean over X +/- k cycles) and that of beta-NiOOH at the end of
+# the file (the mean over the last 2k+1 cycles that have the peak); every
+# cycle gives the backward current at both, so the shift from the gamma to
+# the beta phase can be followed. The learning needs the whole file, so it
+# runs once per file before the cycles (cv_core.learned_for_file) and
+# reaches the cycles through CycleContext.learned.
+
+TRACK_E = {'E_gamma': 1.30, 'E_beta': 1.35}
+TRACK_LEARN = {'ref_cycle': 100, 'pm': 2}
+TRACK_LAST_SPARE = 5   # earlier cycles to fall back on when the last ones have no peak
+TRACK_PHASES = ('gamma', 'beta')
+
+
+def _track_columns(v, curve):
+    if v.key == 'learned':
+        return ([f'track_E_{ph}_{curve}' for ph in TRACK_PHASES]
+                + [f'track_Ic_{ph}_{curve}' for ph in TRACK_PHASES])
+    return [f'track_fix_Ic_{ph}_{curve}' for ph in TRACK_PHASES]
+
+
+def track_learning_params(selection):
+    """Settings of the learned peak tracking when it is on in `selection`
+    (a file's group selection), else None."""
+    try:
+        fam = selection['families']['ptrack']
+        v = fam['variants']['learned']
+    except (KeyError, TypeError):
+        return None
+    if not (fam.get('on') and v.get('on') and fam.get('curves')):
+        return None
+    p = dict(TRACK_LEARN)
+    p.update({k: v['params'][k] for k in TRACK_LEARN
+              if v.get('params', {}).get(k) is not None})
+    return p
+
+
+def track_learning_cycles(have, ref_cycle, pm):
+    """(cycles ref_cycle - pm ... ref_cycle + pm, the last cycles) from the
+    cycle numbers in the file `have`; the last ones are 2*pm + 1 plus
+    TRACK_LAST_SPARE earlier ones to fall back on (a last cycle cut short
+    has no peak)."""
+    have = sorted(int(c) for c in have)
+    pm = max(0, int(pm))
+    ref = [c for c in have if abs(c - int(ref_cycle)) <= pm]
+    return ref, have[-(2 * pm + 1 + TRACK_LAST_SPARE):]
+
+
+def learn_track_potentials(peaks, ref, last, pm=0):
+    """peaks: {cycle: {curve: (anodic E, cathodic E)}}. Per curve, the mean
+    cathodic peak potential of the `ref` cycles (gamma) and of the latest
+    2*pm + 1 of the `last` cycles that have the peak (beta): {curve:
+    {'gamma', 'beta' (V, NaN if no peak was found), 'used': {'gamma',
+    'beta': [cycles]}}}."""
+    n = 2 * max(0, int(pm)) + 1
+    out = {}
+    for curve in ('raw', 'corr'):
+        d = {'used': {}}
+        for ph, cyc in (('gamma', ref), ('beta', last)):
+            got = [(c, peaks[c][curve][1]) for c in cyc
+                   if c in peaks and curve in peaks[c] and np.isfinite(peaks[c][curve][1])]
+            if ph == 'beta':
+                got = got[-n:]          # the latest cycles that have the peak
+            d[ph] = float(np.mean([e for _, e in got])) if got else np.nan
+            d['used'][ph] = [c for c, _ in got]
+        out[curve] = d
+    return out
+
+
+def track_currents(E, I, e_anodic, e_cathodic):
+    """(forward current at e_anodic, backward current at e_cathodic), mA,
+    interpolated on each branch; NaN where the scan does not reach it."""
+    Ef, If, Eb, Ib = split_forward_backward(E, I)
+    if Ef is None:
+        return np.nan, np.nan
+    return _safe_interp_1d(Ef, If, float(e_anodic)), _safe_interp_1d(Eb, Ib, float(e_cathodic))
+
+
+def _track_compute(ctx, v, curve):
+    c = ctx.curve(curve)
+    if v.key == 'learned':
+        lr = (ctx.learned.get('ptrack') or {}).get(curve) or {}
+        out = {}
+        for ph in TRACK_PHASES:
+            ec = lr.get(ph, np.nan)
+            out[f'track_E_{ph}_{curve}'] = ec
+            out[f'track_Ic_{ph}_{curve}'] = (track_currents(c.E, c.I, np.inf, ec)[1]
+                                            if np.isfinite(ec) else np.nan)
+        return out
+    return {f'track_fix_Ic_{ph}_{curve}': track_currents(c.E, c.I, np.inf,
+                                                          v.params[f'E_{ph}'])[1]
+            for ph in TRACK_PHASES}
+
+
+PEAK_TRACK = MetricFamily(
+    key='ptrack', label='Peak tracking at set potentials',
+    description='Follows the cathodic (reduction) peak through the cycles by the backward '
+                'current at the potential of the gamma-NiOOH and of the beta-NiOOH peak, which '
+                'stay the same in every cycle, so the columns show how the current moves from '
+                'one to the other. Set potentials, or learned from the file (gamma around '
+                'cycle X, beta at the end).',
+    curves=('raw', 'corr'),
+    variants=[Variant('fixed', 'Set potentials',
+                      params=dict(TRACK_E),
+                      param_spec={
+                          'E_gamma': ParamSpec(
+                              'gamma cathodic peak potential (V vs RHE)', 'number',
+                              help='Backward-sweep current here: column track_fix_Ic_gamma.'),
+                          'E_beta': ParamSpec(
+                              'beta cathodic peak potential (V vs RHE)', 'number',
+                              help='Backward-sweep current here: column track_fix_Ic_beta.')}),
+              Variant('learned', 'Learned cathodic peaks: gamma and beta',
+                      default_on=False, params=dict(TRACK_LEARN),
+                      param_spec={
+                          'ref_cycle': ParamSpec(
+                              'gamma cycle X', 'int',
+                              help='The cathodic (reduction) peak around this cycle is the '
+                                   'gamma peak (columns ..._gamma); the one at the end of the '
+                                   'file the beta peak (..._beta). Found as in Peaks (its '
+                                   'cathodic window).'),
+                          'pm': ParamSpec(
+                              '± cycles averaged', 'int', lo=0,
+                              help='The gamma potential is the mean over cycles X - k ... X + k, '
+                                   'the beta potential the mean over the last 2k + 1 cycles '
+                                   'that have the peak (a last cycle cut short is skipped). '
+                                   '0 = the single cycle.')})],
+    compute=_track_compute, columns=_track_columns, default_on=False)
 
 
 # ---- Junction ----
@@ -1625,8 +1819,8 @@ def quality_enabled(sel):
 
 # Display and export order.
 # QUALITY last: its checks read the values of all the others.
-METRIC_FAMILIES = [PEAKS, CHARGE, ONSET, FIXED_E, JUNCTION, CAPACITIVE, INTEGRATION, ACTIVITY,
-                   QUALITY]
+METRIC_FAMILIES = [PEAKS, CHARGE, ONSET, FIXED_E, PEAK_TRACK, JUNCTION, CAPACITIVE, INTEGRATION,
+                   ACTIVITY, QUALITY]
 
 ID_COLUMNS = ['file', 'cycle']
 
@@ -1970,8 +2164,9 @@ def parse_param(spec, text):
             n = int(text)
         except ValueError:
             raise ValueError("a whole number")
-        if n < 1:
-            raise ValueError("at least 1")
+        least = 1 if spec.lo is None else int(spec.lo)   # for 'int', lo is the least value
+        if n < least:
+            raise ValueError(f"at least {least}")
         return n
     if spec.kind == 'int_auto':
         if text == '':

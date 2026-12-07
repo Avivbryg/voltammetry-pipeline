@@ -102,6 +102,12 @@ def test_missing_curve_is_explained_not_drawn():
     assert values == {} and lines == []
 
 
+def test_trend_columns_leave_out_learned_potentials():
+    cols = ['track_E_gamma_raw', 'track_E_beta_raw', 'track_Ic_gamma_raw', 'track_Ic_beta_raw']
+    assert ms.trend_columns(cols) == ['track_Ic_gamma_raw', 'track_Ic_beta_raw']
+    assert ms.trend_columns(['anodic_E_raw']) == ['anodic_E_raw']
+
+
 def test_trend_plot():
     x = [1, 50, 100, 150]
     series = [dict(label='Qa_cap_raw', col='Qa_cap_raw', x=x, y=[1.0, 2.0, np.nan, 3.0]),

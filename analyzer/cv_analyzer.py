@@ -2965,6 +2965,14 @@ PARAM_HELP = [
      "מתאימים קו ישר לענף העולה בחלון קו הבסיס (ברירת מחדל 1.00-1.10 V, מתחת לפיק). "
      "ה-onset הוא הפוטנציאל הראשון שבו הזרם עולה על הקו ב-n פעמים הפיזור (סטיית התקן) "
      "של נקודות קו הבסיס."),
+    ('onset_cap<I>mA_raw  (e.g. onset_cap0p01mA_raw)',
+     "A straight line is fitted to the rising branch in the capacitive window (empty: the "
+     "window of Capacitive current), where there is no faradaic current. The onset is the "
+     "first potential where the current exceeds that line by a set current (0.01 mA = "
+     "0p01mA): an absolute amount above the capacitive current, the same for every sample.",
+     "מתאימים קו ישר לענף העולה בחלון הקיבולי (ריק: החלון של Capacitive current), שבו אין "
+     "זרם פאראדי. ה-onset הוא הפוטנציאל הראשון שבו הזרם עולה על הקו בזרם קבוע (0.01 mA = "
+     "0p01mA): כמות מוחלטת מעל הזרם הקיבולי, זהה לכל הדגימות."),
     ('onset_tangent_raw',
      "The tangent at the steepest point of the rise (largest dI/dE) is extended down to "
      "the baseline line; the onset is where they meet. The textbook construction.",
@@ -2977,6 +2985,28 @@ PARAM_HELP = [
      "הפוטנציאל של dI/dE הגדול ביותר (העלייה התלולה ביותר, נקודת הפיתול של שפת הפיק) "
      "ושל d²I/dE² הגדול ביותר (הכיפוף החד ביותר, היכן שהעלייה מתחילה). משתמש בהחלקת "
      "הנגזרות."),
+
+    ('section', "Peak tracking at set potentials (Metrics…)", "מעקב פיקים בפוטנציאלים קבועים (Metrics…)"),
+    ('track_fix_Ic_gamma_raw, track_fix_Ic_beta_raw  (and _corr)',
+     "The cathodic (reduction) peak followed by the backward-sweep current at two set "
+     "potentials: that of the gamma-NiOOH peak and that of the beta-NiOOH peak. The "
+     "potentials are set under Metrics… (separately for OER and UOR) and stay the same in "
+     "every cycle, so the columns show how the current moves from one peak to the other. "
+     "Off in the Default preset.",
+     "פיק החיזור הקתודי נעקב לפי הזרם בסריקה אחורה בשני פוטנציאלים קבועים: של פיק גאמה ושל "
+     "פיק בטא. הפוטנציאלים נקבעים ב-Metrics… (בנפרד ל-OER ול-UOR) וזהים בכל מחזור, כך "
+     "שהעמודות מראות איך הזרם עובר מפיק אחד לשני. כבוי ב-preset ‏Default."),
+
+    ('track_E_gamma_raw, track_E_beta_raw; track_Ic_gamma_raw, track_Ic_beta_raw',
+     "Learned peak tracking, cathodic peak only. The reduction peak potential around cycle X "
+     "(default 100; the mean over X ± k cycles, default k = 2) is the gamma peak, the one at "
+     "the end of the file (the mean over the last 2k + 1 cycles that have the peak) the beta "
+     "peak. Both potentials are the same in every row of the file; every cycle gives the "
+     "backward-sweep current at each, so the shift from gamma to beta can be followed.",
+     "מעקב פיקים נלמד, הפיק הקתודי בלבד. פוטנציאל פיק החיזור סביב מחזור X (ברירת מחדל 100; "
+     "ממוצע על X ± k מחזורים, ברירת מחדל k = 2) הוא פיק גאמה, והפוטנציאל בסוף הקובץ (ממוצע על "
+     "2k + 1 המחזורים האחרונים שיש בהם פיק) הוא פיק בטא. שני הפוטנציאלים זהים בכל שורות הקובץ; "
+     "כל מחזור נותן את הזרם בסריקה אחורה בכל אחד מהם, כך שאפשר לעקוב אחר המעבר מגאמה לבטא."),
 
     ('section', "Peak shape (Metrics… > Peaks)", "צורת הפיקים (Metrics… > Peaks)"),
     ('Ehalf_raw',
@@ -3650,6 +3680,8 @@ class MetricsDialog(tk.Toplevel):
                     f = sample['files'][p]
                     ocv = f['ocv']
                     cycles = [(c, *f['data'][c]) for c in sorted(f['data'])]
+                    learned = cv_core.learned_for_file(p, settings, sel, cycles=f['data'],
+                                                       cycles_all=f.get('cycles_all'), ocv=ocv)
                 else:                           # the open folder: first, middle, last
                     try:
                         E, I, t, cyc, ocv = self._test_data(p)
@@ -3660,9 +3692,11 @@ class MetricsDialog(tk.Toplevel):
                     pos = np.linspace(0, len(have) - 1, min(self.TEST_CYCLES, len(have)))
                     cycles = [(c, E[cyc == c], I[cyc == c], t[cyc == c])
                               for c in sorted({have[int(round(i))] for i in pos})]
+                    learned = cv_core.learned_for_file(p, settings, sel, cycles_all=have,
+                                                       ocv=ocv, data=(E, I, t, cyc))
                 for c, Ec, Ic, tc in cycles:
                     ctx = cv_core.cycle_context(Ec, Ic, tc, ocv, os.path.basename(p), c,
-                                                settings, sel, smoother=smoother)
+                                                settings, sel, smoother=smoother, learned=learned)
                     if ctx is None:
                         continue
                     g = mf.group_of(p, sel)
@@ -4170,6 +4204,8 @@ class ShowWindow(tk.Toplevel):
         current (mA) and so a line on the plot."""
         out = {}
         for name, sp in self.tvar.param_spec.items():
+            if (self.fam.key, self.tvar.key, name) == ('onset', 'capline', 'thresholds_mA'):
+                continue    # measured from the sloped capacitive line, not from zero
             if sp.kind in ('range', 'range_auto'):
                 out[name] = 'E'
             elif sp.kind in ('numbers', 'number') and '(V' in sp.label:
@@ -4358,6 +4394,18 @@ class ShowWindow(tk.Toplevel):
         self._ncyc.setdefault(path, len(out[0]))
         return out
 
+    def _learned(self, path):
+        """What the analysis learns from the whole file (learned peak
+        tracking), for the settings shown now."""
+        st = self._state
+        cycles, ocv = self._cycles_of(path)
+        allc = (self.sample['files'][path].get('cycles_all') if self.sample else None)
+        try:
+            return cv_core.learned_for_file(path, st['settings'], st['sel'], cycles=cycles,
+                                            cycles_all=allc, ocv=ocv)
+        except Exception:
+            return {}
+
     def _spread(self, path, n):
         keys = self._keys[path]
         if len(keys) <= n:
@@ -4415,7 +4463,8 @@ class ShowWindow(tk.Toplevel):
         g = self._group(path)
         try:
             ctx = cv_core.cycle_context(E, I, t, ocv, os.path.basename(path), c, st['settings'],
-                                        st['sel'], smoother=smoother)
+                                        st['sel'], smoother=smoother,
+                                        learned=self._learned(path))
             if ctx is not None and ctx.curve(st['curve']) is not None:
                 row = mf.analyze_cycle(ctx, st['families'][g])
                 vals = {col: float(row.get(col, np.nan)) for col in st['cols_g'][g]}
@@ -4608,9 +4657,10 @@ class ShowWindow(tk.Toplevel):
                 self.tree.item(p, values=('…', '', '', ''), tags=())
             self._update_cycle_choices()       # the UOR names may have changed
             self._regroup(st['sel'])
-            self.tcol_box.config(values=st['cols'])
-            if self.tcol_var.get() not in st['cols']:
-                self.tcol_var.set(st['cols'][0])
+            tcols = metric_show.trend_columns(st['cols'])
+            self.tcol_box.config(values=tcols)
+            if self.tcol_var.get() not in tcols:
+                self.tcol_var.set(tcols[0])
         path = self.draw_path
         g = self._group(path)
         fam, var, curve = st['fam'][g], st['var'][g], st['curve']
@@ -4619,7 +4669,7 @@ class ShowWindow(tk.Toplevel):
         E, I, t = cycles[c]
         smoother = lambda y: self.app._maybe_smooth(y, for_what='derivatives')
         ctx = cv_core.cycle_context(E, I, t, ocv, os.path.basename(path), c, st['settings'],
-                                    st['sel'], smoother=smoother)
+                                    st['sel'], smoother=smoother, learned=self._learned(path))
         if ctx is None:
             self.fig.clear()
             self.canvas.draw()
@@ -4750,7 +4800,7 @@ class ShowWindow(tk.Toplevel):
         several = len(selected) > 1
         for p in selected:
             done = [c for c in self._spread(p, self.TREND_MAX) if (p, c) in self._cache]
-            mine = self._state['cols_g'][self._group(p)]
+            mine = metric_show.trend_columns(self._state['cols_g'][self._group(p)])
             cols = ([self.tcol_var.get()] if several else mine)
             for col in cols:
                 if col not in mine:
@@ -7576,10 +7626,20 @@ class CVApp:
         if not np.any(sel):
             return None
         settings = getattr(self, '_run_settings', None) or self._run_settings_snapshot(pH, windows)
+        # learned from the whole file (not only the checked cycles), once per file and run
+        memo = self.__dict__.setdefault('_learned_memo', {})
+        mkey = (p, id(settings), id(self.metric_selection))
+        if mkey not in memo:
+            if len(memo) > 200:
+                memo.clear()
+            cyc_all = sorted(set(int(c) for c in np.unique(data['cyc'])))
+            memo[mkey] = cv_core.learned_for_file(
+                p, settings, self.metric_selection, cycles_all=cyc_all,
+                ocv=data.get('ocv', False), data=(data['E'], data['I'], data['t'], data['cyc']))
         return cv_core.cycle_context(
             data['E'][sel], data['I'][sel], data['t'][sel], data.get('ocv', False),
             os.path.basename(p), cyc, settings, self.metric_selection,
-            smoother=lambda y: self._maybe_smooth(y, for_what='derivatives'))
+            smoother=lambda y: self._maybe_smooth(y, for_what='derivatives'), learned=memo[mkey])
 
 
     def run_analysis(self, pairs=None, interactive=True):
@@ -7630,6 +7690,7 @@ class CVApp:
             'settings': self._run_settings_snapshot(pH, windows),
         }
         self._run_settings = self._last_run_record['settings']
+        self._learned_memo = {}
     
         # clear table
         for it in self.analysis_tree.get_children():
