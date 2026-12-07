@@ -24,6 +24,7 @@ Tabs:
 Dependencies: Python 3.9+ with Tkinter, pandas, numpy, matplotlib, pillow
 """
 
+import math
 import os
 import re
 import json
@@ -227,20 +228,97 @@ LOADED_PARAMS = set()
 
 
 # ========== SECTION 3: TREE WIDGETS ==========
+def _betainc(a, b, x):
+    """Regularized incomplete beta function I_x(a, b) (continued fraction,
+    as in Numerical Recipes), so p-values need no SciPy."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    lbeta = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+    front = math.exp(lbeta + a * math.log(x) + b * math.log(1.0 - x))
+    if x > (a + 1.0) / (a + b + 2.0):
+        return 1.0 - _betainc(b, a, 1.0 - x)
+    tiny = 1e-300
+    c, d = 1.0, 1.0 - (a + b) * x / (a + 1.0)
+    d = 1.0 / (d if abs(d) > tiny else tiny)
+    f = d
+    for m in range(1, 300):
+        for num in (m * (b - m) * x / ((a + 2 * m - 1) * (a + 2 * m)),
+                    -(a + m) * (a + b + m) * x / ((a + 2 * m) * (a + 2 * m + 1))):
+            d = 1.0 + num * d
+            d = 1.0 / (d if abs(d) > tiny else tiny)
+            c = 1.0 + num / c
+            c = c if abs(c) > tiny else tiny
+            f *= c * d
+        if abs(c * d - 1.0) < 1e-12:
+            break
+    return front * f / a
+
+
+def corr_pvalue(r, n):
+    """Two-sided p-value of a correlation r from n pairs (t test with n - 2
+    degrees of freedom; the same test as for the slope of the line, and the
+    usual approximation for Spearman's rho)."""
+    if not np.isfinite(r) or n < 3:
+        return np.nan
+    df = n - 2
+    if abs(r) >= 1.0:
+        return 0.0
+    t2 = r * r * df / (1.0 - r * r)
+    return float(_betainc(df / 2.0, 0.5, df / (df + t2)))
+
+
+def spearman_pvalue(rx, ry, rho):
+    """Two-sided p of Spearman's rho from the ranks: exact (every
+    permutation) up to 8 points, where the t approximation is poor (it gives
+    p = 0 for rho = 1, while 3 points are in order by chance one time in 6);
+    the t approximation above that."""
+    n = len(rx)
+    if not np.isfinite(rho) or n < 3:
+        return np.nan
+    if n > 8:
+        if abs(rho) >= 1.0:
+            return 2.0 / math.factorial(n)
+        return corr_pvalue(rho, n)
+    perms = np.array(list(itertools.permutations(range(n))))
+    ryp = np.asarray(ry, dtype=float)[perms]
+    a = np.asarray(rx, dtype=float) - np.mean(rx)
+    b = ryp - ryp.mean(axis=1, keepdims=True)
+    r = (b @ a) / (np.sqrt((b * b).sum(axis=1)) * np.sqrt((a * a).sum()))
+    return float(np.mean(np.abs(r) >= abs(rho) - 1e-12))
+
+
 def linear_fit(x, y):
     """Least-squares line through the finite (x, y) pairs: dict with slope,
-    intercept, r2 and n, or None with fewer than 3 points or no spread in x."""
+    intercept, r2, p (two-sided, slope = 0), rho and p_rho (Spearman, on the
+    ranks with ties averaged) and n; None with fewer than 3 points or no
+    spread in x."""
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
     m = np.isfinite(x) & np.isfinite(y)
     x, y = x[m], y[m]
     if x.size < 3 or np.ptp(x) == 0:
         return None
+    n = int(x.size)
     slope, intercept = np.polyfit(x, y, 1)
     ss_res = float(np.sum((y - (slope * x + intercept)) ** 2))
     ss_tot = float(np.sum((y - y.mean()) ** 2))
     r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else np.nan
-    return dict(slope=float(slope), intercept=float(intercept), r2=r2, n=int(x.size))
+    r = float(np.corrcoef(x, y)[0, 1]) if ss_tot > 0 else np.nan
+    rx = pd.Series(x).rank().to_numpy()
+    ry = pd.Series(y).rank().to_numpy()
+    rho = float(np.corrcoef(rx, ry)[0, 1]) if np.ptp(ry) > 0 else np.nan
+    return dict(slope=float(slope), intercept=float(intercept), r2=r2, n=n,
+                p=corr_pvalue(r, n), rho=rho, p_rho=spearman_pvalue(rx, ry, rho))
+
+
+def fmt_p(p):
+    if not np.isfinite(p):
+        return "n/a"
+    if p < 1e-16:
+        return "< 1e-16"
+    return f"{p:.2g}" if p >= 1e-3 else f"{p:.1e}"
 
 
 class ParamTree(ttk.Frame):
@@ -2460,11 +2538,17 @@ class CVExplorer(tk.Tk):
                            np.max(xa[np.isfinite(xa) & np.isfinite(ya)])])
             self.sc_ax.plot(xx, fr["slope"] * xx + fr["intercept"], color=col, lw=1.4, ls="--")
             txt = (f"y = {fr['slope']:.4g}·x {'+' if fr['intercept'] >= 0 else '-'} "
-                   f"{abs(fr['intercept']):.4g}, R² = {fr['r2']:.3f}, n = {fr['n']}")
+                   f"{abs(fr['intercept']):.4g}, R² = {fr['r2']:.3f}, p = {fmt_p(fr['p'])}, "
+                   f"n = {fr['n']}")
+            sp = f"Spearman ρ = {fr['rho']:.3f}, p = {fmt_p(fr['p_rho'])}"
             handles.append(Line2D([0], [0], color=col, lw=1.4, ls="--"))
-            labels.append(f"fit {name}: R² {fr['r2']:.3f}" if fit_mode != "One line, all points"
-                          else f"fit: {txt}")
-            report.append(f"{name}: {txt}")
+            labels.append(f"fit {name}: R² {fr['r2']:.3f}, p {fmt_p(fr['p'])}, ρ {fr['rho']:.2f}"
+                          if fit_mode != "One line, all points" else f"fit: {txt}\n{sp}")
+            report.append(f"{name}: {txt}; {sp}")
+        if report and mode == "Per cycle points":
+            report.append("(p treats every point as independent; the cycles of one experiment "
+                          "are not, so with per-cycle points p is too small. One point per "
+                          "experiment gives an honest p.)")
         if hasattr(self, "sc_fit_lbl"):
             self.sc_fit_lbl.config(text="\n".join(report))
         self._sc_update_excluded_label()
