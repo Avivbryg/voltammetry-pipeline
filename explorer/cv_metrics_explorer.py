@@ -227,6 +227,22 @@ LOADED_PARAMS = set()
 
 
 # ========== SECTION 3: TREE WIDGETS ==========
+def linear_fit(x, y):
+    """Least-squares line through the finite (x, y) pairs: dict with slope,
+    intercept, r2 and n, or None with fewer than 3 points or no spread in x."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    m = np.isfinite(x) & np.isfinite(y)
+    x, y = x[m], y[m]
+    if x.size < 3 or np.ptp(x) == 0:
+        return None
+    slope, intercept = np.polyfit(x, y, 1)
+    ss_res = float(np.sum((y - (slope * x + intercept)) ** 2))
+    ss_tot = float(np.sum((y - y.mean()) ** 2))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else np.nan
+    return dict(slope=float(slope), intercept=float(intercept), r2=r2, n=int(x.size))
+
+
 class ParamTree(ttk.Frame):
     """
     A tree widget for choosing parameter names: every parameter has a check
@@ -1383,11 +1399,38 @@ class CVExplorer(tk.Tk):
 
         self._add_norm_controls(left, "sc")
 
+        fit = ttk.LabelFrame(left, text="Linear regression")
+        fit.pack(fill=tk.X, pady=(8, 0))
+        self.sc_fit = ttk.Combobox(fit, state="readonly", width=30,
+                                   values=["No fit", "One line, all points", "One line per colour group"])
+        self.sc_fit.set("No fit")
+        self.sc_fit.pack(anchor="w", padx=6, pady=(4, 2))
+        self.sc_fit.bind("<<ComboboxSelected>>", lambda e: self._schedule_plot("sc"))
+        self.sc_fit_lbl = ttk.Label(fit, text="", foreground="#0a4d8c", wraplength=290, justify="left")
+        self.sc_fit_lbl.pack(anchor="w", padx=6, pady=(0, 4))
+
+        exc = ttk.LabelFrame(left, text="Excluded points")
+        exc.pack(fill=tk.X, pady=(8, 0))
+        ttk.Label(exc, text="Click a point on the plot to exclude it (grey x, left out of the "
+                            "fit); click it again to bring it back. Kept for each X / Y pair "
+                            "and point mode. Not while zoom or pan is on.",
+                  foreground="#666", wraplength=290).pack(anchor="w", padx=6, pady=(4, 2))
+        er = ttk.Frame(exc); er.pack(fill=tk.X, padx=6, pady=(0, 4))
+        self.sc_exc_lbl = ttk.Label(er, text="none")
+        self.sc_exc_lbl.pack(side=tk.LEFT)
+        self.sc_hide_exc_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(er, text="hide them", variable=self.sc_hide_exc_var,
+                        command=lambda: self._schedule_plot("sc")).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(er, text="Include all", command=self._sc_clear_excluded).pack(side=tk.RIGHT)
+
         self._add_style_controls(left, "sc", x_is_cycle=False, show_legend=True)
 
         ttk.Button(left, text="Plot", command=self.plot_scatter).pack(anchor="w", pady=(6, 0))
 
         self.sc_fig, self.sc_ax, self.sc_canvas = self._make_plot_area(right)
+        self._sc_excluded = set()     # (x param, y param, point mode, experiment, cycle)
+        self._sc_points = []          # [(x, y, exclusion key)] as plotted, for clicks
+        self.sc_canvas.mpl_connect("button_press_event", self._sc_click)
         return root
 
     def _build_tab_corr(self, nb: ttk.Notebook):
@@ -2286,11 +2329,13 @@ class CVExplorer(tk.Tk):
                 xs = x[m].to_numpy()
                 ys = y[m].to_numpy()
                 cs = cyc[m].to_numpy().astype(float)  # cycles for alpha gradient
+                ids = [int(c) for c in cs]
     
             elif mode == "One point per experiment (mean)":
                 xs = np.array([x.mean(skipna=True)])
                 ys = np.array([y.mean(skipna=True)])
                 cs = None
+                ids = ["mean"]
     
             else:  # "One point per experiment (last cycle)"
                 m = x.notna() & y.notna()
@@ -2300,58 +2345,81 @@ class CVExplorer(tk.Tk):
                 xs = np.array([x.iloc[last_idx]])
                 ys = np.array([y.iloc[last_idx]])
                 cs = None
-    
+                ids = [int(cyc.iloc[last_idx])]
+
             key = group_key(exp)
-            groups.setdefault(key, []).append((xs, ys, cs))
+            excl = np.array([(x_param, y_param, mode, stem, c) in self._sc_excluded for c in ids],
+                            dtype=bool)
+            keys = [(x_param, y_param, mode, stem, c) for c in ids]
+            groups.setdefault(key, []).append((xs, ys, cs, excl, keys))
     
         if not groups:
+            self._sc_points = []
+            self._sc_update_excluded_label()
             self._note("showinfo", "Nothing to plot", "No matching data for the chosen parameters.")
             return
-    
+
         # Group colors (keep existing logic)
         color_map = group_color_map(list(groups.keys()))
-    
+
         # Dot size / alpha (fallbacks if not implemented)
         dot_size = float(self.dot_size.get()) if hasattr(self, "dot_size") else 18.0
         alpha_max = float(self.dot_alpha.get()) if hasattr(self, "dot_alpha") else 0.9
         alpha_min = 0.15  # first cycles more transparent
-    
+        hide_exc = bool(self.sc_hide_exc_var.get())
+
+        self._sc_points = []
+        fit_data = {}           # group -> (x, y) of the points kept
+        ex_x, ex_y = [], []
         for key, series_list in groups.items():
             xs_all = np.concatenate([t[0] for t in series_list])
             ys_all = np.concatenate([t[1] for t in series_list])
-    
+            ex_all = np.concatenate([t[3] for t in series_list])
+            keys_all = [k for t in series_list for k in t[4]]
+            keep = ~ex_all
+            for xv, yv, kk, e in zip(xs_all, ys_all, keys_all, ex_all):
+                if np.isfinite(xv) and np.isfinite(yv) and not (e and hide_exc):
+                    self._sc_points.append((float(xv), float(yv), kk))
+            ex_x += list(xs_all[ex_all]); ex_y += list(ys_all[ex_all])
+            fit_data[key] = (xs_all[keep], ys_all[keep])
+
             base = color_map.get(key, "C0")
             r, g, b, _ = mcolors.to_rgba(base)
-    
+
             if mode == "Per cycle points":
                 cs_all = np.concatenate([t[2] for t in series_list]).astype(float)
-    
+
                 cmin = np.nanmin(cs_all)
                 cmax = np.nanmax(cs_all)
                 if not np.isfinite(cmin) or not np.isfinite(cmax) or cmax == cmin:
                     tnorm = np.ones_like(cs_all)
                 else:
                     tnorm = (cs_all - cmin) / (cmax - cmin)
-    
+
                 alphas = alpha_min + tnorm * (alpha_max - alpha_min)
-    
+
                 colors = np.column_stack([
                     np.full_like(alphas, r),
                     np.full_like(alphas, g),
                     np.full_like(alphas, b),
                     alphas
                 ])
-    
-                self.sc_ax.scatter(xs_all, ys_all, c=colors, s=dot_size, label=key)
-    
-            else:
-                self.sc_ax.scatter(xs_all, ys_all, color=base, s=dot_size, alpha=alpha_max, label=key)
-    
+                if keep.any():
+                    self.sc_ax.scatter(xs_all[keep], ys_all[keep], c=colors[keep], s=dot_size, label=key)
+
+            elif keep.any():
+                self.sc_ax.scatter(xs_all[keep], ys_all[keep], color=base, s=dot_size,
+                                   alpha=alpha_max, label=key)
+
+        if ex_x and not hide_exc:
+            self.sc_ax.scatter(ex_x, ex_y, marker="x", color="#9a9a9a", s=max(dot_size, 20),
+                               linewidths=1.0, zorder=1)
+
         # Titles/labels via your auto system
         self._auto["sc"]["title"] = f"Scatter: {y_param} vs {x_param}"
         self._auto["sc"]["xlabel"] = self._norm_ylabel(x_param, *norm)
         self._auto["sc"]["ylabel"] = self._norm_ylabel(y_param, *norm)
-    
+
         handles = []
         labels = []
         for key in groups.keys():
@@ -2368,7 +2436,39 @@ class CVExplorer(tk.Tk):
                 )
             )
             labels.append(key)
-    
+        if ex_x and not hide_exc:
+            handles.append(Line2D([0], [0], marker="x", linestyle="None", color="#9a9a9a"))
+            labels.append(f"excluded ({len(ex_x)})")
+
+        # linear regression on the points kept
+        fit_mode = self.sc_fit.get() if hasattr(self, "sc_fit") else "No fit"
+        fit_lines = []
+        if fit_mode == "One line, all points":
+            xa = np.concatenate([v[0] for v in fit_data.values()])
+            ya = np.concatenate([v[1] for v in fit_data.values()])
+            fit_lines.append(("all points", xa, ya, "#222222"))
+        elif fit_mode == "One line per colour group":
+            for key, (xa, ya) in fit_data.items():
+                fit_lines.append((str(key), xa, ya, color_map.get(key, "C0")))
+        report = []
+        for name, xa, ya, col in fit_lines:
+            fr = linear_fit(xa, ya)
+            if fr is None:
+                report.append(f"{name}: fewer than 3 points, no fit")
+                continue
+            xx = np.array([np.min(xa[np.isfinite(xa) & np.isfinite(ya)]),
+                           np.max(xa[np.isfinite(xa) & np.isfinite(ya)])])
+            self.sc_ax.plot(xx, fr["slope"] * xx + fr["intercept"], color=col, lw=1.4, ls="--")
+            txt = (f"y = {fr['slope']:.4g}·x {'+' if fr['intercept'] >= 0 else '-'} "
+                   f"{abs(fr['intercept']):.4g}, R² = {fr['r2']:.3f}, n = {fr['n']}")
+            handles.append(Line2D([0], [0], color=col, lw=1.4, ls="--"))
+            labels.append(f"fit {name}: R² {fr['r2']:.3f}" if fit_mode != "One line, all points"
+                          else f"fit: {txt}")
+            report.append(f"{name}: {txt}")
+        if hasattr(self, "sc_fit_lbl"):
+            self.sc_fit_lbl.config(text="\n".join(report))
+        self._sc_update_excluded_label()
+
         self._sc_legend_hl = (handles, labels)
 
         self.sc_ax.grid(True, alpha=0.25)
@@ -2376,6 +2476,33 @@ class CVExplorer(tk.Tk):
         self.sc_canvas.draw_idle()
         self._apply_styles_all()
 
+
+    def _sc_click(self, event):
+        """Click on the scatter plot: exclude the nearest point, or bring it back."""
+        tb = getattr(self.sc_canvas, "toolbar", None)
+        if (event.button != 1 or event.inaxes is not self.sc_ax or (tb is not None and tb.mode)
+                or not self._sc_points):
+            return
+        xy = np.array([(p[0], p[1]) for p in self._sc_points])
+        disp = self.sc_ax.transData.transform(xy)
+        d = np.hypot(disp[:, 0] - event.x, disp[:, 1] - event.y)
+        k = int(np.argmin(d))
+        if d[k] > 8:
+            return
+        self._sc_excluded.symmetric_difference_update({self._sc_points[k][2]})
+        self._schedule_plot("sc")
+
+    def _sc_clear_excluded(self):
+        pair = (self.sc_x_cb.get(), self.sc_y_cb.get(), self.sc_mode.get())
+        self._sc_excluded = {k for k in self._sc_excluded if k[:3] != pair}
+        self._schedule_plot("sc")
+
+    def _sc_update_excluded_label(self):
+        if not hasattr(self, "sc_exc_lbl"):
+            return
+        pair = (self.sc_x_cb.get(), self.sc_y_cb.get(), self.sc_mode.get())
+        n = sum(1 for k in self._sc_excluded if k[:3] == pair)
+        self.sc_exc_lbl.config(text=f"{n} excluded" if n else "none")
 
     # ========== SECTION 13: CORRELATION MATRIX ==========
     def _corr_on_filter_change(self):
