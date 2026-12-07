@@ -267,6 +267,12 @@ def _onset(fig, ctx, v, curve, values):
                 else:
                     _blank(ax1, col, f'{k:g} sigma',
                            _why_blank(Iw - (a * Ew + b), k * sd) if Ew.size else '')
+        if key == 'tangent':
+            # the rising branch above the window, up to the vertex, for perspective
+            Er, Ir = mf.forward_window(c.E, c.I, hi, np.inf)
+            if Er.size > 1:
+                ax1.plot(Er, Ir, color='#aaaaaa', lw=1.2, label='rest of the rising branch')
+                If = np.concatenate([If, Ir])
         if key == 'tangent' and np.isfinite(a) and Ew.size >= 5:
             Is = ctx.smooth_derivatives(Iw) if ctx.smooth_derivatives else Iw
             npts = int(v.params.get('fit_points') or 1)
