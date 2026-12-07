@@ -9,6 +9,7 @@ conversion, the Mode-A OER correction, cleaning, scan rate, smoothing, the
 CycleContext of one cycle, analysis of one file, and the CSV writer.
 """
 
+import json
 import os
 
 import numpy as np
@@ -415,12 +416,14 @@ def derivative_smoother(settings):
 # =================== One cycle ===================
 MIN_SWEEP_V = 0.01   # a "cycle" whose potential spans less than this is not a CV cycle
 
-def cycle_context(E, I, t, is_ocv, file, cycle, settings, selection, smoother=None):
+def cycle_context(E, I, t, is_ocv, file, cycle, settings, selection, smoother=None,
+                  learned=None):
     """CycleContext for one cycle, or None if the cycle has too few points.
 
     E: potential as recorded (converted here to RHE), I in mA, t in s.
     The raw curve is the cycle with non-finite points removed, in time
-    order. The OER correction is always attempted; when it is not valid, or
+    order. `learned`: what learned_for_file found in the whole file.
+    The OER correction is always attempted; when it is not valid, or
     the file is OCV, the corr curve is None and every corr column stays
     empty. The corr curve keeps the same E points as the raw one.
     """
@@ -464,7 +467,67 @@ def cycle_context(E, I, t, is_ocv, file, cycle, settings, selection, smoother=No
     return mf.CycleContext(
         file=file, cycle=int(cycle), curves={'raw': raw, 'corr': corr},
         junction_range=mf.JUNCTION_RANGE, onset_min_run=int(settings.get('onset_min_run') or 4),
-        smooth_derivatives=smoother or derivative_smoother(settings), **kw)
+        smooth_derivatives=smoother or derivative_smoother(settings), learned=learned or {},
+        **kw)
+
+
+_LEARNED = {}     # learned_for_file results, by file and settings
+
+
+def learned_for_file(path, settings, selection, cycles=None, cycles_all=None, ocv=False,
+                     data=None):
+    """What the analysis of a cycle needs from the whole file: {} unless the
+    learned peak tracking is on for this file's group; then {'ptrack':
+    {curve: ...}} (mf.learn_track_potentials) from the peaks around cycle X
+    and of the last cycles.
+
+    cycles: {cycle: (E, I, t)} in memory (may be only some of them);
+    cycles_all: every cycle number of the file (None: the keys of
+    `cycles`). data: the whole file (E, I, t, cyc), if already read. Cycles
+    needed but not in `cycles` or `data` are read from the file."""
+    name = os.path.basename(path)
+    sel = mf.selection_for(selection, name)
+    lp = mf.track_learning_params(sel)
+    if lp is None:
+        return {}
+    have = sorted(cycles_all if cycles_all is not None else (cycles or {}))
+    ref, last = mf.track_learning_cycles(have, lp['ref_cycle'], lp['n_cycles'])
+    key = (os.path.abspath(path), tuple(ref), tuple(last), bool(ocv),
+           json.dumps(settings, sort_keys=True, default=str),
+           json.dumps(mf.shared_settings(sel), sort_keys=True, default=str))
+    if key in _LEARNED:
+        return _LEARNED[key]
+    file_data = [] if data is None else [tuple(data) + (None,)]
+
+    def get(c):
+        if cycles and c in cycles:
+            return cycles[c]
+        if not file_data:
+            try:
+                file_data.append(read_cached(path))
+            except Exception:
+                file_data.append(None)
+        if file_data[0] is None:
+            return None
+        E, I, t, cyc, _meta = file_data[0]
+        m = np.asarray(cyc) == c
+        return (E[m], I[m], t[m]) if np.any(m) else None
+
+    peaks = {}
+    for c in sorted(set(ref) | set(last)):
+        d = get(c)
+        if d is None:
+            continue
+        ctx = cycle_context(d[0], d[1], d[2], ocv, name, c, settings, sel)
+        if ctx is None:
+            continue
+        peaks[c] = {cv: (lambda pk: (pk[0], pk[2]))(ctx.peaks(cv))
+                    for cv in ('raw', 'corr') if ctx.curve(cv) is not None}
+    out = {'ptrack': mf.learn_track_potentials(peaks, ref, last)}
+    if len(_LEARNED) > 500:
+        _LEARNED.clear()
+    _LEARNED[key] = out
+    return out
 
 
 # =================== One file ===================
@@ -520,13 +583,15 @@ def analyze_file(path, settings, selection, cycles=None, use_cache=False):
     quality = mf.quality_enabled(selection)
     have = sorted(set(int(c) for c in cyc))
     todo = have if cycles is None else [c for c in have if c in set(cycles)]
+    learned = learned_for_file(path, settings, selection, cycles_all=have,
+                               ocv=meta.get('ocv', False), data=(E, I, t, cyc))
     out = {'rows': [], 'columns': mf.all_columns(families), 'flags': [], 'errors': [],
            'corr_valid': 0,
            'missing_cycles': [] if cycles is None else sorted(set(cycles) - set(have))}
     for c in todo:
         sel = (cyc == c)
         ctx = cycle_context(E[sel], I[sel], t[sel], meta.get('ocv', False), name, c,
-                            settings, selection, smoother)
+                            settings, selection, smoother, learned=learned)
         if ctx is None:
             continue
         row = mf.analyze_cycle(ctx, families)

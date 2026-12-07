@@ -724,6 +724,42 @@ def test_peak_tracking_currents():
     assert fam.columns(fam.variants[0], 'corr') == ['track_Ia_corr', 'track_Ic_corr']
 
 
+
+def test_learned_track_cycles_and_medians():
+    ref, last = mf.track_learning_cycles(range(1, 1001), 100, 5)
+    assert ref == [98, 99, 100, 101, 102] and last == [996, 997, 998, 999, 1000]
+    ref, last = mf.track_learning_cycles(range(1, 51), 100, 5)       # ends before X
+    assert ref == [] and last == [46, 47, 48, 49, 50]
+    peaks = {98: {'raw': (1.40, 1.30)}, 99: {'raw': (1.41, np.nan)}, 100: {'raw': (1.42, 1.32)},
+             999: {'raw': (1.45, 1.35)}, 1000: {'raw': (1.46, 1.36)}}
+    lr = mf.learn_track_potentials(peaks, [98, 99, 100], [999, 1000])['raw']
+    assert lr['an_ag'] == 1.41 and abs(lr['cat_ag'] - 1.31) < 1e-12
+    assert abs(lr['an_bb'] - 1.455) < 1e-12 and abs(lr['cat_bb'] - 1.355) < 1e-12
+    assert np.isnan(mf.learn_track_potentials(peaks, [], [999])['raw']['an_ag'])
+
+
+def test_learned_track_on_a_file():
+    import cv_core
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'sample_data',
+                        'ACT_A_10001_Nitrate_sample.mpt')
+    sel = mf.default_selection()
+    fam = sel['families']['ptrack']
+    fam['on'] = True
+    fam['curves'] = ['raw']
+    fam['variants']['fixed']['on'] = False
+    fam['variants']['learned']['on'] = True
+    fam['variants']['learned']['params'].update(ref_cycle=2, n_cycles=1)
+    res = cv_core.analyze_file(path, cv_core.default_settings(), sel)
+    rows = {r['cycle']: r for r in res['rows']}
+    # the alpha/gamma potentials are the peaks of cycle 2, the beta/beta ones of the last cycle
+    last = max(rows)
+    assert rows[1]['track_E_an_ag_raw'] == rows[2]['anodic_E_raw'] == rows[last]['track_E_an_ag_raw']
+    assert rows[1]['track_E_cat_bb_raw'] == rows[last]['cathodic_E_raw']
+    # cycle 2 at its own anodic peak potential: the peak current
+    assert abs(rows[2]['track_Ia_ag_raw'] - rows[2]['anodic_I_raw']) < 1e-9
+    assert all(np.isfinite(rows[c]['track_Ic_bb_raw']) for c in rows)
+
+
 if __name__ == '__main__':
     tests = [f for n, f in sorted(globals().items()) if n.startswith('test_')]
     for f in tests:

@@ -63,6 +63,12 @@ EXPLAIN = {
         "potential, the cathodic peak by the current of the falling branch at the cathodic "
         "peak potential. The potentials are the same in every cycle (right: the values "
         "against cycle show how the current at that place changes).",
+    ('ptrack', 'learned'):
+        "Learned from the whole file: the peak potentials around cycle X (median over the set "
+        "number of cycles) are the alpha/gamma couple, those of the last cycles the beta/beta "
+        "couple. Every cycle gives the current of the rising branch at both anodic potentials "
+        "and of the falling branch at both cathodic ones (dashed: alpha/gamma, dotted: "
+        "beta/beta), so the shift of the current from one phase to the other can be followed.",
     ('onset', 'capline'):
         "A straight line is fitted to the rising branch in the capacitive window (no "
         "faradaic current) and extended under the rise. The onset is the first potential "
@@ -668,7 +674,45 @@ def _fixedE(fig, ctx, v, curve, values):
 
 # ---------------------------------------------------------------- peak tracking
 
+def _ptrack_learned(fig, ctx, v, curve, values):
+    c = ctx.curve(curve)
+    ax = fig.add_subplot(1, 1, 1)
+    _full(ax, c, None)
+    Ef, If = _branch(c, 'fwd')
+    Eb, Ib = _branch(c, 'bwd')
+    ax.plot(Ef, If, color='#c0392b', lw=1.2, label='rising branch')
+    ax.plot(Eb, Ib, color=LINE, lw=1.2, label='falling branch')
+    lr = (ctx.learned.get('ptrack') or {}).get(curve) or {}
+    lines = []
+    if not lr:
+        lines.append("Nothing learned for this file (no peaks around cycle X or at the end).")
+    for ph, ls, name in (('ag', '--', 'alpha/gamma'), ('bb', ':', 'beta/beta')):
+        for pk, what, col, mk in (('an', 'Ia', '#c0392b', 'o'), ('cat', 'Ic', LINE, 's')):
+            Et = values.get(f'track_E_{pk}_{ph}_{curve}', np.nan)
+            val = values.get(f'track_{what}_{ph}_{curve}', np.nan)
+            if np.isfinite(Et):
+                ax.axvline(Et, color=col, lw=1.0, ls=ls)
+                if np.isfinite(val):
+                    ax.plot([Et], [val], mk, color=col, ms=7,
+                            mfc=col if ph == 'ag' else 'white', mew=1.5)
+            ax.plot([], [], color=col, ls=ls,
+                    label=f'{what} {name} at {_fmt(Et, "V")}: {_fmt(val, "mA")}')
+    for ph, k, name in (('ag', 'ref', 'alpha/gamma'), ('bb', 'last', 'beta/beta')):
+        cyc = lr.get(k) or []
+        span = (f"cycles {cyc[0]}-{cyc[-1]}" if len(cyc) > 1 else
+                f"cycle {cyc[0]}" if cyc else "no cycles")
+        lines.append(f"{name}: median peak potentials of {span} (Peaks windows): "
+                     f"Epa {_fmt(lr.get('an_' + ph), 'V')}, Epc {_fmt(lr.get('cat_' + ph), 'V')}.")
+    if lr and lr.get('ref') and lr.get('last') and set(lr['ref']) & set(lr['last']):
+        lines.append("The file ends near cycle X: the two sets of cycles overlap, so the "
+                     "alpha/gamma and beta/beta potentials are not independent.")
+    ax.legend(fontsize=8, loc='upper left')
+    return lines
+
+
 def _ptrack(fig, ctx, v, curve, values):
+    if v.key == 'learned':
+        return _ptrack_learned(fig, ctx, v, curve, values)
     c = ctx.curve(curve)
     ax = fig.add_subplot(1, 1, 1)
     _full(ax, c, None)

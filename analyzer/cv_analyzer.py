@@ -2998,6 +2998,19 @@ PARAM_HELP = [
      "בכל מחזור, כך שהעמודות מראות איך משתנה הזרם במקום הפיק, גם כשהפיק זז או דועך. כבוי "
      "ב-preset ‏Default."),
 
+    ('track_E_an_ag_raw, track_E_cat_ag_raw, track_E_an_bb_raw, track_E_cat_bb_raw; '
+     'track_Ia_ag_raw, track_Ia_bb_raw, track_Ic_ag_raw, track_Ic_bb_raw',
+     "Learned peak tracking. The peak potentials around cycle X (default 100; the median of "
+     "the set number of cycles) are taken as the alpha/gamma couple (ag), those of the last "
+     "cycles of the file as the beta/beta couple (bb). The four potentials are the same in "
+     "every row of the file; every cycle gives the forward current at both anodic potentials "
+     "and the backward current at both cathodic ones, so the shift from alpha/gamma to "
+     "beta/beta can be followed.",
+     "מעקב פיקים נלמד. פוטנציאלי הפיקים סביב מחזור X (ברירת מחדל 100; החציון של מספר המחזורים "
+     "שנקבע) הם זוג אלפא/גאמה (ag), ואלה של המחזורים האחרונים בקובץ הם זוג בטא/בטא (bb). ארבעת "
+     "הפוטנציאלים זהים בכל שורות הקובץ; כל מחזור נותן את הזרם קדימה בשני הפוטנציאלים האנודיים "
+     "ואת הזרם אחורה בשני הקתודיים, כך שאפשר לעקוב אחר המעבר מאלפא/גאמה לבטא/בטא."),
+
     ('section', "Peak shape (Metrics… > Peaks)", "צורת הפיקים (Metrics… > Peaks)"),
     ('Ehalf_raw',
      "Half-wave potential E½ = (Epa + Epc) / 2: an estimate of the formal potential of the "
@@ -3670,6 +3683,8 @@ class MetricsDialog(tk.Toplevel):
                     f = sample['files'][p]
                     ocv = f['ocv']
                     cycles = [(c, *f['data'][c]) for c in sorted(f['data'])]
+                    learned = cv_core.learned_for_file(p, settings, sel, cycles=f['data'],
+                                                       cycles_all=f.get('cycles_all'), ocv=ocv)
                 else:                           # the open folder: first, middle, last
                     try:
                         E, I, t, cyc, ocv = self._test_data(p)
@@ -3680,9 +3695,11 @@ class MetricsDialog(tk.Toplevel):
                     pos = np.linspace(0, len(have) - 1, min(self.TEST_CYCLES, len(have)))
                     cycles = [(c, E[cyc == c], I[cyc == c], t[cyc == c])
                               for c in sorted({have[int(round(i))] for i in pos})]
+                    learned = cv_core.learned_for_file(p, settings, sel, cycles_all=have,
+                                                       ocv=ocv, data=(E, I, t, cyc))
                 for c, Ec, Ic, tc in cycles:
                     ctx = cv_core.cycle_context(Ec, Ic, tc, ocv, os.path.basename(p), c,
-                                                settings, sel, smoother=smoother)
+                                                settings, sel, smoother=smoother, learned=learned)
                     if ctx is None:
                         continue
                     g = mf.group_of(p, sel)
@@ -4380,6 +4397,18 @@ class ShowWindow(tk.Toplevel):
         self._ncyc.setdefault(path, len(out[0]))
         return out
 
+    def _learned(self, path):
+        """What the analysis learns from the whole file (learned peak
+        tracking), for the settings shown now."""
+        st = self._state
+        cycles, ocv = self._cycles_of(path)
+        allc = (self.sample['files'][path].get('cycles_all') if self.sample else None)
+        try:
+            return cv_core.learned_for_file(path, st['settings'], st['sel'], cycles=cycles,
+                                            cycles_all=allc, ocv=ocv)
+        except Exception:
+            return {}
+
     def _spread(self, path, n):
         keys = self._keys[path]
         if len(keys) <= n:
@@ -4437,7 +4466,8 @@ class ShowWindow(tk.Toplevel):
         g = self._group(path)
         try:
             ctx = cv_core.cycle_context(E, I, t, ocv, os.path.basename(path), c, st['settings'],
-                                        st['sel'], smoother=smoother)
+                                        st['sel'], smoother=smoother,
+                                        learned=self._learned(path))
             if ctx is not None and ctx.curve(st['curve']) is not None:
                 row = mf.analyze_cycle(ctx, st['families'][g])
                 vals = {col: float(row.get(col, np.nan)) for col in st['cols_g'][g]}
@@ -4641,7 +4671,7 @@ class ShowWindow(tk.Toplevel):
         E, I, t = cycles[c]
         smoother = lambda y: self.app._maybe_smooth(y, for_what='derivatives')
         ctx = cv_core.cycle_context(E, I, t, ocv, os.path.basename(path), c, st['settings'],
-                                    st['sel'], smoother=smoother)
+                                    st['sel'], smoother=smoother, learned=self._learned(path))
         if ctx is None:
             self.fig.clear()
             self.canvas.draw()
@@ -7598,10 +7628,20 @@ class CVApp:
         if not np.any(sel):
             return None
         settings = getattr(self, '_run_settings', None) or self._run_settings_snapshot(pH, windows)
+        # learned from the whole file (not only the checked cycles), once per file and run
+        memo = self.__dict__.setdefault('_learned_memo', {})
+        mkey = (p, id(settings), id(self.metric_selection))
+        if mkey not in memo:
+            if len(memo) > 200:
+                memo.clear()
+            cyc_all = sorted(set(int(c) for c in np.unique(data['cyc'])))
+            memo[mkey] = cv_core.learned_for_file(
+                p, settings, self.metric_selection, cycles_all=cyc_all,
+                ocv=data.get('ocv', False), data=(data['E'], data['I'], data['t'], data['cyc']))
         return cv_core.cycle_context(
             data['E'][sel], data['I'][sel], data['t'][sel], data.get('ocv', False),
             os.path.basename(p), cyc, settings, self.metric_selection,
-            smoother=lambda y: self._maybe_smooth(y, for_what='derivatives'))
+            smoother=lambda y: self._maybe_smooth(y, for_what='derivatives'), learned=memo[mkey])
 
 
     def run_analysis(self, pairs=None, interactive=True):
@@ -7652,6 +7692,7 @@ class CVApp:
             'settings': self._run_settings_snapshot(pH, windows),
         }
         self._run_settings = self._last_run_record['settings']
+        self._learned_memo = {}
     
         # clear table
         for it in self.analysis_tree.get_children():

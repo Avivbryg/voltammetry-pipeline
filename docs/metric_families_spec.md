@@ -147,8 +147,17 @@ carry the setting, e.g. `onset_p10_raw`, `onset_k5_raw`, `onset_abs0p5mA_raw`.
 **Peak tracking at set potentials** (`ptrack`)
 - *fixed*: forward current at a set anodic peak potential (`track_Ia_*`)
   and backward current at a set cathodic peak potential (`track_Ic_*`),
-  raw and corr. The potentials are the same in every cycle. A learned
-  variant (potentials taken from the data) is planned.
+  raw and corr. The potentials are the same in every cycle.
+- *learned*: the potentials come from the file. The median peak potentials
+  (Peaks windows) of `n_cycles` cycles around `ref_cycle` X (default 100,
+  5) are the alpha/gamma couple, those of the last `n_cycles` cycles the
+  beta/beta couple. Columns `track_E_{an,cat}_{ag,bb}_*` (the potentials,
+  constant within a file) and `track_I{a,c}_{ag,bb}_*` (forward current at
+  the anodic, backward at the cathodic potentials, every cycle). Computed
+  once per file before its cycles (`cv_core.learned_for_file`), passed to
+  the cycles in `CycleContext.learned`; the GUI run, Batch, Test and Show
+  all use the whole file (Show / Test read the needed cycles from the file
+  when the sample does not hold them).
 
 **Peaks (more)**
 - *E½* = (Epa + Epc) / 2: the formal-potential estimate of the couple; often

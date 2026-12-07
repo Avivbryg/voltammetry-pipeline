@@ -670,6 +670,9 @@ class CycleContext:
     flags: list = field(default_factory=list)
     # the row being built; the quality family reads the other families' values
     row: Optional[dict] = None
+    # what was learned from the whole file before its cycles are analyzed
+    # (see learn_track_potentials): {'ptrack': {curve: {...}}}
+    learned: dict = field(default_factory=dict)
 
     def flag(self, key, subject, detail=''):
         self.flags.append((key, subject, detail))
@@ -1168,14 +1171,66 @@ FIXED_E = MetricFamily(
 # cathodic peak by the backward current at another: unlike the peak search,
 # the potential does not move from cycle to cycle, so the columns follow the
 # current of the peak's place even when the peak shifts or fades. 'fixed'
-# takes the two potentials as set; a learned variant (potentials taken from
-# the data) is to follow.
+# takes the two potentials as set. 'learned' takes them from the file: the
+# peak potentials around cycle X (default 100) are the alpha/gamma couple,
+# those of the last cycles the beta/beta couple (the film ages from
+# alpha/gamma Ni(OH)2/NiOOH into the beta phases); every cycle is then
+# measured at all four potentials. The learning needs the whole file, so it
+# runs once per file before the cycles (cv_core.learned_for_file) and
+# reaches the cycles through CycleContext.learned.
 
 TRACK_E = {'E_anodic': 1.42, 'E_cathodic': 1.33}
+TRACK_LEARN = {'ref_cycle': 100, 'n_cycles': 5}
+TRACK_PHASES = ('ag', 'bb')          # alpha/gamma, beta/beta
 
 
 def _track_columns(v, curve):
+    if v.key == 'learned':
+        return ([f'track_E_{pk}_{ph}_{curve}' for ph in TRACK_PHASES for pk in ('an', 'cat')]
+                + [f'track_{ic}_{ph}_{curve}' for ic in ('Ia', 'Ic') for ph in TRACK_PHASES])
     return [f'track_Ia_{curve}', f'track_Ic_{curve}']
+
+
+def track_learning_params(selection):
+    """Settings of the learned peak tracking when it is on in `selection`
+    (a file's group selection), else None."""
+    try:
+        fam = selection['families']['ptrack']
+        v = fam['variants']['learned']
+    except (KeyError, TypeError):
+        return None
+    if not (fam.get('on') and v.get('on') and fam.get('curves')):
+        return None
+    p = dict(TRACK_LEARN)
+    p.update({k: v['params'][k] for k in TRACK_LEARN if v.get('params', {}).get(k)})
+    return p
+
+
+def track_learning_cycles(have, ref_cycle, n_cycles):
+    """(cycles around ref_cycle, the last cycles): n_cycles each, from the
+    cycle numbers in the file `have`."""
+    have = sorted(int(c) for c in have)
+    n = max(1, int(n_cycles))
+    lo = int(ref_cycle) - (n - 1) // 2
+    ref = [c for c in have if lo <= c < lo + n]
+    return ref, have[-n:]
+
+
+def learn_track_potentials(peaks, ref, last):
+    """peaks: {cycle: {curve: (anodic E, cathodic E)}}. The median peak
+    potentials of the `ref` cycles (alpha/gamma) and of the `last` cycles
+    (beta/beta), per curve: {curve: {'an_ag', 'cat_ag', 'an_bb', 'cat_bb'
+    (V, NaN if no peak was found there), 'ref', 'last' (the cycles)}}."""
+    out = {}
+    for curve in ('raw', 'corr'):
+        d = {'ref': list(ref), 'last': list(last)}
+        for ph, cyc in (('ag', ref), ('bb', last)):
+            for j, pk in enumerate(('an', 'cat')):
+                vals = [peaks[c][curve][j] for c in cyc if c in peaks and curve in peaks[c]]
+                vals = [x for x in vals if np.isfinite(x)]
+                d[f'{pk}_{ph}'] = float(np.median(vals)) if vals else np.nan
+        out[curve] = d
+    return out
 
 
 def track_currents(E, I, e_anodic, e_cathodic):
@@ -1189,6 +1244,18 @@ def track_currents(E, I, e_anodic, e_cathodic):
 
 def _track_compute(ctx, v, curve):
     c = ctx.curve(curve)
+    if v.key == 'learned':
+        lr = (ctx.learned.get('ptrack') or {}).get(curve) or {}
+        out = {}
+        for ph in TRACK_PHASES:
+            ea, ec = lr.get(f'an_{ph}', np.nan), lr.get(f'cat_{ph}', np.nan)
+            out[f'track_E_an_{ph}_{curve}'] = ea
+            out[f'track_E_cat_{ph}_{curve}'] = ec
+            ia, ic = track_currents(c.E, c.I, ea if np.isfinite(ea) else np.inf,
+                                    ec if np.isfinite(ec) else np.inf)
+            out[f'track_Ia_{ph}_{curve}'] = ia
+            out[f'track_Ic_{ph}_{curve}'] = ic
+        return out
     ia, ic = track_currents(c.E, c.I, v.params['E_anodic'], v.params['E_cathodic'])
     return {f'track_Ia_{curve}': ia, f'track_Ic_{curve}': ic}
 
@@ -1198,7 +1265,9 @@ PEAK_TRACK = MetricFamily(
     description='Follows the anodic and the cathodic peak through the cycles by the current at '
                 'the potential of each peak: the forward current at the anodic peak potential '
                 'and the backward current at the cathodic one. The potentials stay the same in '
-                'every cycle, so the columns show how the current at that place changes.',
+                'every cycle, so the columns show how the current at that place changes. Set '
+                'by hand, or learned from the file: the peaks around cycle X (alpha/gamma) and '
+                'of the last cycles (beta/beta).',
     curves=('raw', 'corr'),
     variants=[Variant('fixed', 'Set potentials',
                       params=dict(TRACK_E),
@@ -1208,7 +1277,20 @@ PEAK_TRACK = MetricFamily(
                               help='Forward-sweep current here: column track_Ia.'),
                           'E_cathodic': ParamSpec(
                               'Cathodic peak potential (V vs RHE)', 'number',
-                              help='Backward-sweep current here: column track_Ic.')})],
+                              help='Backward-sweep current here: column track_Ic.')}),
+              Variant('learned', 'Learned potentials: alpha/gamma and beta/beta',
+                      default_on=False, params=dict(TRACK_LEARN),
+                      param_spec={
+                          'ref_cycle': ParamSpec(
+                              'alpha/gamma cycle X', 'int',
+                              help='The peak potentials found around this cycle are the '
+                                   'alpha/gamma couple (columns ..._ag).'),
+                          'n_cycles': ParamSpec(
+                              'Cycles for each potential', 'int',
+                              help='The median peak potential of this many cycles around X, '
+                                   'and of this many last cycles of the file (the beta/beta '
+                                   'couple, columns ..._bb). The peaks are those of Peaks '
+                                   '(its windows).')})],
     compute=_track_compute, columns=_track_columns, default_on=False)
 
 
