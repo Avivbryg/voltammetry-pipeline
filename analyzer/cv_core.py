@@ -491,7 +491,7 @@ def learned_for_file(path, settings, selection, cycles=None, cycles_all=None, oc
     if lp is None:
         return {}
     have = sorted(cycles_all if cycles_all is not None else (cycles or {}))
-    ref, last = mf.track_learning_cycles(have, lp['ref_cycle'], lp['n_cycles'])
+    ref, last = mf.track_learning_cycles(have, lp['ref_cycle'], lp['pm'])
     key = (os.path.abspath(path), tuple(ref), tuple(last), bool(ocv),
            json.dumps(settings, sort_keys=True, default=str),
            json.dumps(mf.shared_settings(sel), sort_keys=True, default=str))
@@ -523,7 +523,7 @@ def learned_for_file(path, settings, selection, cycles=None, cycles_all=None, oc
             continue
         peaks[c] = {cv: (lambda pk: (pk[0], pk[2]))(ctx.peaks(cv))
                     for cv in ('raw', 'corr') if ctx.curve(cv) is not None}
-    out = {'ptrack': mf.learn_track_potentials(peaks, ref, last, lp['n_cycles'])}
+    out = {'ptrack': mf.learn_track_potentials(peaks, ref, last, lp['pm'])}
     if len(_LEARNED) > 500:
         _LEARNED.clear()
     _LEARNED[key] = out

@@ -725,24 +725,21 @@ def test_peak_tracking_currents():
 
 
 
-def test_learned_track_cycles_and_medians():
-    # default: the single cycle X, and the last cycle (with earlier ones to fall back on)
-    ref, last = mf.track_learning_cycles(range(1, 1001), 100, 1)
-    assert ref == [100] and last == [995, 996, 997, 998, 999, 1000]
-    ref, last = mf.track_learning_cycles(range(1, 1001), 100, 5)
+def test_learned_track_cycles_and_means():
+    ref, last = mf.track_learning_cycles(range(1, 1001), 100, 2)
     assert ref == [98, 99, 100, 101, 102] and last[-5:] == [996, 997, 998, 999, 1000]
-    ref, _ = mf.track_learning_cycles(range(1, 51), 100, 1)            # ends before X
-    assert ref == []
-    peaks = {100: {'raw': (1.40, 1.30)},
-             999: {'raw': (1.45, 1.35)}, 1000: {'raw': (np.nan, 1.36)}}  # last cycle cut short
-    lr = mf.learn_track_potentials(peaks, [100], [999, 1000], 1)['raw']
-    assert lr['an_ag'] == 1.40 and lr['cat_ag'] == 1.30
-    assert lr['an_bb'] == 1.45 and lr['used']['an_bb'] == [999]       # fell back to 999
-    assert lr['cat_bb'] == 1.36 and lr['used']['cat_bb'] == [1000]
-    assert np.isnan(mf.learn_track_potentials(peaks, [], [999], 1)['raw']['an_ag'])
-    med = mf.learn_track_potentials({1: {'raw': (1.40, 1.3)}, 2: {'raw': (1.42, 1.3)},
-                                     3: {'raw': (1.47, 1.3)}}, [1, 2, 3], [3], 3)['raw']
-    assert med['an_ag'] == 1.42
+    assert len(last) == 5 + mf.TRACK_LAST_SPARE
+    assert mf.track_learning_cycles(range(1, 1001), 100, 0)[0] == [100]
+    assert mf.track_learning_cycles(range(1, 51), 100, 2)[0] == []     # ends before X
+    peaks = {99: {'raw': (1.4, 1.30)}, 100: {'raw': (1.4, 1.32)}, 101: {'raw': (1.4, np.nan)},
+             998: {'raw': (1.4, 1.36)}, 999: {'raw': (1.4, 1.38)},
+             1000: {'raw': (1.4, np.nan)}}                               # last cycle cut short
+    lr = mf.learn_track_potentials(peaks, [99, 100, 101], [997, 998, 999, 1000], 1)['raw']
+    assert abs(lr['gamma'] - 1.31) < 1e-12 and lr['used']['gamma'] == [99, 100]
+    assert abs(lr['beta'] - 1.37) < 1e-12 and lr['used']['beta'] == [998, 999]
+    assert np.isnan(mf.learn_track_potentials(peaks, [], [999], 0)['raw']['gamma'])
+    spec = mf.PEAK_TRACK.variants[1].param_spec['pm']
+    assert mf.parse_param(spec, '0') == 0
 
 
 def test_learned_track_on_a_file():
@@ -755,17 +752,17 @@ def test_learned_track_on_a_file():
     fam['curves'] = ['raw']
     fam['variants']['fixed']['on'] = False
     fam['variants']['learned']['on'] = True
-    fam['variants']['learned']['params'].update(ref_cycle=2, n_cycles=1)
+    fam['variants']['learned']['params'].update(ref_cycle=2, pm=0)
     res = cv_core.analyze_file(path, cv_core.default_settings(), sel)
+    assert 'track_Ia_raw' not in res['columns'] and 'track_E_gamma_raw' in res['columns']
     rows = {r['cycle']: r for r in res['rows']}
-    # the alpha/gamma potentials are the peaks of cycle 2, the beta/beta ones of the last cycle
     last = max(rows)
-    assert rows[1]['track_E_an_ag_raw'] == rows[2]['anodic_E_raw'] == rows[last]['track_E_an_ag_raw']
-    assert rows[1]['track_E_cat_bb_raw'] == rows[last]['cathodic_E_raw']
-    # cycle 2 at its own anodic peak potential: the peak current
-    assert abs(rows[2]['track_Ia_ag_raw'] - rows[2]['anodic_I_raw']) < 1e-9
-    assert all(np.isfinite(rows[c]['track_Ic_bb_raw']) for c in rows)
-
+    # gamma: the cathodic peak of cycle 2; beta: of the last cycle; the same in every row
+    assert rows[1]['track_E_gamma_raw'] == rows[2]['cathodic_E_raw'] == rows[last]['track_E_gamma_raw']
+    assert rows[1]['track_E_beta_raw'] == rows[last]['cathodic_E_raw']
+    # cycle 2 at its own cathodic peak potential: the peak current
+    assert abs(rows[2]['track_Ic_gamma_raw'] - rows[2]['cathodic_I_raw']) < 1e-9
+    assert all(np.isfinite(rows[c]['track_Ic_beta_raw']) for c in rows)
 
 if __name__ == '__main__':
     tests = [f for n, f in sorted(globals().items()) if n.startswith('test_')]

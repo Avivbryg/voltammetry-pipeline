@@ -148,17 +148,17 @@ carry the setting, e.g. `onset_p10_raw`, `onset_k5_raw`, `onset_abs0p5mA_raw`.
 - *fixed*: forward current at a set anodic peak potential (`track_Ia_*`)
   and backward current at a set cathodic peak potential (`track_Ic_*`),
   raw and corr. The potentials are the same in every cycle.
-- *learned*: the potentials come from the file. The anodic and the cathodic
-  peak (Peaks windows) of cycle `ref_cycle` X (default 100) are the
-  alpha/gamma couple, those of the last cycle the beta/beta couple, one
-  peak each (`n_cycles` > 1: the median of that many cycles; a last cycle
-  without the peak falls back to the one before). Columns `track_E_{an,cat}_{ag,bb}_*` (the potentials,
-  constant within a file) and `track_I{a,c}_{ag,bb}_*` (forward current at
-  the anodic, backward at the cathodic potentials, every cycle). Computed
-  once per file before its cycles (`cv_core.learned_for_file`), passed to
-  the cycles in `CycleContext.learned`; the GUI run, Batch, Test and Show
-  all use the whole file (Show / Test read the needed cycles from the file
-  when the sample does not hold them).
+- *learned*: cathodic peak only, potentials from the file. The mean
+  cathodic peak potential (Peaks cathodic window) of cycles X ± k
+  (`ref_cycle` default 100, `pm` k default 2) is the gamma-NiOOH reduction
+  peak; the mean of the last 2k + 1 cycles that have the peak (a last cycle
+  cut short is skipped) the beta-NiOOH one. Columns `track_E_gamma_*`,
+  `track_E_beta_*` (constant within a file) and `track_Ic_gamma_*`,
+  `track_Ic_beta_*` (backward current there, every cycle). Computed once
+  per file before its cycles (`cv_core.learned_for_file`), passed to the
+  cycles in `CycleContext.learned`; the GUI run, Batch, Test and Show all
+  use the whole file (Show / Test read the needed cycles from the file when
+  the sample does not hold them).
 
 **Peaks (more)**
 - *E½* = (Epa + Epc) / 2: the formal-potential estimate of the couple; often

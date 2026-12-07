@@ -64,12 +64,11 @@ EXPLAIN = {
         "peak potential. The potentials are the same in every cycle (right: the values "
         "against cycle show how the current at that place changes).",
     ('ptrack', 'learned'):
-        "Learned from the whole file: the anodic and the cathodic peak of cycle X are the "
-        "alpha/gamma couple, those of the last cycle the beta/beta couple (one peak each; a "
-        "median of several cycles if set). "
-        "Every cycle gives the current of the rising branch at both anodic potentials "
-        "and of the falling branch at both cathodic ones (dashed: alpha/gamma, dotted: "
-        "beta/beta), so the shift of the current from one phase to the other can be followed.",
+        "Only the cathodic (reduction) peak. Learned from the whole file: its potential around "
+        "cycle X (the mean over X - k ... X + k) is the gamma peak, its potential at the end "
+        "of the file (the mean over the last 2k + 1 cycles with the peak) the beta peak. Every "
+        "cycle gives the current of the falling branch at both potentials (dashed: gamma, "
+        "dotted: beta), so the shift from gamma to beta can be followed.",
     ('onset', 'capline'):
         "A straight line is fitted to the rising branch in the capacitive window (no "
         "faradaic current) and extended under the rise. The onset is the first potential "
@@ -677,43 +676,41 @@ def _fixedE(fig, ctx, v, curve, values):
 
 def _ptrack_learned(fig, ctx, v, curve, values):
     c = ctx.curve(curve)
-    ax = fig.add_subplot(1, 1, 1)
-    _full(ax, c, None)
-    Ef, If = _branch(c, 'fwd')
-    Eb, Ib = _branch(c, 'bwd')
-    ax.plot(Ef, If, color='#c0392b', lw=1.2, label='rising branch')
-    ax.plot(Eb, Ib, color=LINE, lw=1.2, label='falling branch')
+    ax0, ax1 = fig.add_subplot(1, 2, 1), fig.add_subplot(1, 2, 2)
+    _full(ax0, c, 'Whole cycle')
     lr = (ctx.learned.get('ptrack') or {}).get(curve) or {}
+    used = lr.get('used') or {}
+    Es = [lr.get(ph, np.nan) for ph in mf.TRACK_PHASES]
+    fin = [e for e in Es if np.isfinite(e)]
+    lo, hi = ((min(fin) - 0.06, max(fin) + 0.06) if fin else tuple(ctx.cath_window))
+    Eb, Ib = mf.branch_window(c.E, c.I, lo, hi, 'backward')
+    ax1.plot(Eb, Ib, color=LINE, lw=1.4, label='falling branch')
+    ax0.axvspan(lo, hi, color=WIN, zorder=0)
     lines = []
     if not lr:
-        lines.append("Nothing learned for this file (no peaks around cycle X or at the end).")
-    for ph, ls, name in (('ag', '--', 'alpha/gamma'), ('bb', ':', 'beta/beta')):
-        for pk, what, col, mk in (('an', 'Ia', '#c0392b', 'o'), ('cat', 'Ic', LINE, 's')):
-            Et = values.get(f'track_E_{pk}_{ph}_{curve}', np.nan)
-            val = values.get(f'track_{what}_{ph}_{curve}', np.nan)
-            if np.isfinite(Et):
-                ax.axvline(Et, color=col, lw=1.0, ls=ls)
-                if np.isfinite(val):
-                    ax.plot([Et], [val], mk, color=col, ms=7,
-                            mfc=col if ph == 'ag' else 'white', mew=1.5)
-            ax.plot([], [], color=col, ls=ls,
-                    label=f'{what} {name} at {_fmt(Et, "V")}: {_fmt(val, "mA")}')
-    used = lr.get('used') or {}
-
-    def span(cyc):
-        cyc = sorted(cyc or [])
-        return (f"cycles {cyc[0]}-{cyc[-1]}" if len(cyc) > 1 else
-                f"cycle {cyc[0]}" if cyc else "no cycle with this peak")
-    for ph, name in (('ag', 'alpha/gamma'), ('bb', 'beta/beta')):
-        lines.append(f"{name}: Epa {_fmt(lr.get('an_' + ph), 'V')} from "
-                     f"{span(used.get('an_' + ph))}, Epc {_fmt(lr.get('cat_' + ph), 'V')} from "
-                     f"{span(used.get('cat_' + ph))} (Peaks windows).")
-    ag = set(used.get('an_ag', []) + used.get('cat_ag', []))
-    bb = set(used.get('an_bb', []) + used.get('cat_bb', []))
-    if ag & bb:
-        lines.append("The file ends at cycle X: the alpha/gamma and beta/beta potentials come "
-                     "from the same cycle.")
-    ax.legend(fontsize=8, loc='upper left')
+        lines.append("Nothing learned for this file.")
+    for ph, col, ls, mfc, name in (('gamma', '#8e44ad', '--', '#8e44ad', 'gamma'),
+                                   ('beta', '#d35400', ':', 'white', 'beta')):
+        Et = values.get(f'track_E_{ph}_{curve}', np.nan)
+        val = values.get(f'track_Ic_{ph}_{curve}', np.nan)
+        if np.isfinite(Et):
+            for ax in (ax0, ax1):
+                ax.axvline(Et, color=col, lw=1.1, ls=ls)
+            if np.isfinite(val):
+                ax1.plot([Et], [val], 's', color=col, ms=8, mfc=mfc, mew=1.5)
+        ax1.plot([], [], color=col, ls=ls, label=f'{name} {_fmt(Et, "V")}: Ic {_fmt(val, "mA")}')
+        cyc = sorted(used.get(ph) or [])
+        span = (f"cycles {cyc[0]}-{cyc[-1]} ({len(cyc)} with the peak)" if len(cyc) > 1 else
+                f"cycle {cyc[0]}" if cyc else "no cycle with the peak")
+        lines.append(f"{name}: cathodic peak {_fmt(lr.get(ph), 'V')}, the mean of {span}.")
+    if set(used.get('gamma') or []) & set(used.get('beta') or []):
+        lines.append("The file ends near cycle X: gamma and beta come from the same cycles.")
+    ax1.set_xlabel('E (V vs RHE)')
+    ax1.set_ylabel('I (mA)')
+    ax1.set_title('Falling branch near the two potentials', fontsize=9)
+    _ylim_around(ax1, Ib if Ib.size else [0])
+    ax0.legend(fontsize=7, loc='upper left')
+    ax1.legend(fontsize=8, loc='lower left')
     return lines
 
 

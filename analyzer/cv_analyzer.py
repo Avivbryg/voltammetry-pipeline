@@ -2998,20 +2998,16 @@ PARAM_HELP = [
      "בכל מחזור, כך שהעמודות מראות איך משתנה הזרם במקום הפיק, גם כשהפיק זז או דועך. כבוי "
      "ב-preset ‏Default."),
 
-    ('track_E_an_ag_raw, track_E_cat_ag_raw, track_E_an_bb_raw, track_E_cat_bb_raw; '
-     'track_Ia_ag_raw, track_Ia_bb_raw, track_Ic_ag_raw, track_Ic_bb_raw',
-     "Learned peak tracking. The anodic and the cathodic peak of cycle X (default 100) "
-     "are taken as the alpha/gamma couple (ag), those of the last cycle of the file as the "
-     "beta/beta couple (bb); one peak each (a last cycle cut short, without the peak, is "
-     "skipped for the one before it). The four potentials are the same in "
-     "every row of the file; every cycle gives the forward current at both anodic potentials "
-     "and the backward current at both cathodic ones, so the shift from alpha/gamma to "
-     "beta/beta can be followed.",
-     "מעקב פיקים נלמד. הפיק האנודי והפיק הקתודי של מחזור X (ברירת מחדל 100) הם זוג אלפא/גאמה "
-     "(ag), ואלה של המחזור האחרון בקובץ הם זוג בטא/בטא (bb); פיק אחד לכל אחד (מחזור אחרון "
-     "שנקטע בלי הפיק מוחלף בזה שלפניו). ארבעת "
-     "הפוטנציאלים זהים בכל שורות הקובץ; כל מחזור נותן את הזרם קדימה בשני הפוטנציאלים האנודיים "
-     "ואת הזרם אחורה בשני הקתודיים, כך שאפשר לעקוב אחר המעבר מאלפא/גאמה לבטא/בטא."),
+    ('track_E_gamma_raw, track_E_beta_raw; track_Ic_gamma_raw, track_Ic_beta_raw',
+     "Learned peak tracking, cathodic peak only. The reduction peak potential around cycle X "
+     "(default 100; the mean over X ± k cycles, default k = 2) is the gamma peak, the one at "
+     "the end of the file (the mean over the last 2k + 1 cycles that have the peak) the beta "
+     "peak. Both potentials are the same in every row of the file; every cycle gives the "
+     "backward-sweep current at each, so the shift from gamma to beta can be followed.",
+     "מעקב פיקים נלמד, הפיק הקתודי בלבד. פוטנציאל פיק החיזור סביב מחזור X (ברירת מחדל 100; "
+     "ממוצע על X ± k מחזורים, ברירת מחדל k = 2) הוא פיק גאמה, והפוטנציאל בסוף הקובץ (ממוצע על "
+     "2k + 1 המחזורים האחרונים שיש בהם פיק) הוא פיק בטא. שני הפוטנציאלים זהים בכל שורות הקובץ; "
+     "כל מחזור נותן את הזרם בסריקה אחורה בכל אחד מהם, כך שאפשר לעקוב אחר המעבר מגאמה לבטא."),
 
     ('section', "Peak shape (Metrics… > Peaks)", "צורת הפיקים (Metrics… > Peaks)"),
     ('Ehalf_raw',

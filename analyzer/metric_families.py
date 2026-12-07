@@ -736,7 +736,7 @@ class ParamSpec:
 
     kind: 'numbers' (list of floats), 'range' (two floats, low < high),
           'range_auto' (a range, or empty = the program's own window),
-          'number' (one float), 'int' (one whole number >= 1),
+          'number' (one float), 'int' (one whole number >= 1, or >= lo),
           'bool' (yes / no, a checkbox in the panel),
           'choice' (one of `options`, a drop-down in the panel),
           'words' (comma-separated texts, e.g. parts of file names),
@@ -1167,28 +1167,30 @@ FIXED_E = MetricFamily(
 
 # ---- Peak tracking at set potentials ----
 #
-# The anodic peak is followed by the forward current at one potential, the
-# cathodic peak by the backward current at another: unlike the peak search,
-# the potential does not move from cycle to cycle, so the columns follow the
-# current of the peak's place even when the peak shifts or fades. 'fixed'
-# takes the two potentials as set. 'learned' takes them from the file: the
-# anodic and the cathodic peak of cycle X (default 100) are the alpha/gamma
-# couple (one peak each), those of the last cycle the beta/beta couple (the film ages from
-# alpha/gamma Ni(OH)2/NiOOH into the beta phases); every cycle is then
-# measured at all four potentials. The learning needs the whole file, so it
+# A peak is followed by the current at a fixed potential: unlike the peak
+# search, the potential does not move from cycle to cycle, so the column
+# follows the current at the peak's place even when the peak shifts or
+# fades. 'fixed': the anodic peak by the forward current at one set
+# potential, the cathodic peak by the backward current at another.
+# 'learned': only the cathodic (reduction) peak, at two potentials taken
+# from the file: the reduction peak of gamma-NiOOH around cycle X (default
+# 100, the mean over X +/- k cycles) and that of beta-NiOOH at the end of
+# the file (the mean over the last 2k+1 cycles that have the peak); every
+# cycle gives the backward current at both, so the shift from the gamma to
+# the beta phase can be followed. The learning needs the whole file, so it
 # runs once per file before the cycles (cv_core.learned_for_file) and
 # reaches the cycles through CycleContext.learned.
 
 TRACK_E = {'E_anodic': 1.42, 'E_cathodic': 1.33}
-TRACK_LEARN = {'ref_cycle': 100, 'n_cycles': 1}
+TRACK_LEARN = {'ref_cycle': 100, 'pm': 2}
 TRACK_LAST_SPARE = 5   # earlier cycles to fall back on when the last ones have no peak
-TRACK_PHASES = ('ag', 'bb')          # alpha/gamma, beta/beta
+TRACK_PHASES = ('gamma', 'beta')
 
 
 def _track_columns(v, curve):
     if v.key == 'learned':
-        return ([f'track_E_{pk}_{ph}_{curve}' for ph in TRACK_PHASES for pk in ('an', 'cat')]
-                + [f'track_{ic}_{ph}_{curve}' for ic in ('Ia', 'Ic') for ph in TRACK_PHASES])
+        return ([f'track_E_{ph}_{curve}' for ph in TRACK_PHASES]
+                + [f'track_Ic_{ph}_{curve}' for ph in TRACK_PHASES])
     return [f'track_Ia_{curve}', f'track_Ic_{curve}']
 
 
@@ -1203,40 +1205,39 @@ def track_learning_params(selection):
     if not (fam.get('on') and v.get('on') and fam.get('curves')):
         return None
     p = dict(TRACK_LEARN)
-    p.update({k: v['params'][k] for k in TRACK_LEARN if v.get('params', {}).get(k)})
+    p.update({k: v['params'][k] for k in TRACK_LEARN
+              if v.get('params', {}).get(k) is not None})
     return p
 
 
-def track_learning_cycles(have, ref_cycle, n_cycles):
-    """(cycles at ref_cycle, the last cycles) from the cycle numbers in the
-    file `have`: cycle X itself (n_cycles = 1, the default), or n_cycles
-    around it; the last n_cycles cycles, plus TRACK_LAST_SPARE earlier ones
-    to fall back on (a last cycle cut short has no peak)."""
+def track_learning_cycles(have, ref_cycle, pm):
+    """(cycles ref_cycle - pm ... ref_cycle + pm, the last cycles) from the
+    cycle numbers in the file `have`; the last ones are 2*pm + 1 plus
+    TRACK_LAST_SPARE earlier ones to fall back on (a last cycle cut short
+    has no peak)."""
     have = sorted(int(c) for c in have)
-    n = max(1, int(n_cycles))
-    lo = int(ref_cycle) - (n - 1) // 2
-    ref = [c for c in have if lo <= c < lo + n]
-    return ref, have[-(n + TRACK_LAST_SPARE):]
+    pm = max(0, int(pm))
+    ref = [c for c in have if abs(c - int(ref_cycle)) <= pm]
+    return ref, have[-(2 * pm + 1 + TRACK_LAST_SPARE):]
 
 
-def learn_track_potentials(peaks, ref, last, n_cycles=1):
-    """peaks: {cycle: {curve: (anodic E, cathodic E)}}. Per curve, the peak
-    potentials of the `ref` cycles (alpha/gamma; with several, their
-    median) and of the last n_cycles of the `last` cycles that have that
-    peak (beta/beta): {curve: {'an_ag', 'cat_ag', 'an_bb', 'cat_bb' (V,
-    NaN if no peak was found), 'used': {same keys: [cycles]}}}."""
-    n = max(1, int(n_cycles))
+def learn_track_potentials(peaks, ref, last, pm=0):
+    """peaks: {cycle: {curve: (anodic E, cathodic E)}}. Per curve, the mean
+    cathodic peak potential of the `ref` cycles (gamma) and of the latest
+    2*pm + 1 of the `last` cycles that have the peak (beta): {curve:
+    {'gamma', 'beta' (V, NaN if no peak was found), 'used': {'gamma',
+    'beta': [cycles]}}}."""
+    n = 2 * max(0, int(pm)) + 1
     out = {}
     for curve in ('raw', 'corr'):
         d = {'used': {}}
-        for ph, cyc in (('ag', ref), ('bb', last)):
-            for j, pk in enumerate(('an', 'cat')):
-                got = [(c, peaks[c][curve][j]) for c in cyc
-                       if c in peaks and curve in peaks[c] and np.isfinite(peaks[c][curve][j])]
-                if ph == 'bb':
-                    got = got[-n:]          # the latest cycles that have the peak
-                d[f'{pk}_{ph}'] = float(np.median([e for _, e in got])) if got else np.nan
-                d['used'][f'{pk}_{ph}'] = [c for c, _ in got]
+        for ph, cyc in (('gamma', ref), ('beta', last)):
+            got = [(c, peaks[c][curve][1]) for c in cyc
+                   if c in peaks and curve in peaks[c] and np.isfinite(peaks[c][curve][1])]
+            if ph == 'beta':
+                got = got[-n:]          # the latest cycles that have the peak
+            d[ph] = float(np.mean([e for _, e in got])) if got else np.nan
+            d['used'][ph] = [c for c, _ in got]
         out[curve] = d
     return out
 
@@ -1256,13 +1257,10 @@ def _track_compute(ctx, v, curve):
         lr = (ctx.learned.get('ptrack') or {}).get(curve) or {}
         out = {}
         for ph in TRACK_PHASES:
-            ea, ec = lr.get(f'an_{ph}', np.nan), lr.get(f'cat_{ph}', np.nan)
-            out[f'track_E_an_{ph}_{curve}'] = ea
-            out[f'track_E_cat_{ph}_{curve}'] = ec
-            ia, ic = track_currents(c.E, c.I, ea if np.isfinite(ea) else np.inf,
-                                    ec if np.isfinite(ec) else np.inf)
-            out[f'track_Ia_{ph}_{curve}'] = ia
-            out[f'track_Ic_{ph}_{curve}'] = ic
+            ec = lr.get(ph, np.nan)
+            out[f'track_E_{ph}_{curve}'] = ec
+            out[f'track_Ic_{ph}_{curve}'] = (track_currents(c.E, c.I, np.inf, ec)[1]
+                                            if np.isfinite(ec) else np.nan)
         return out
     ia, ic = track_currents(c.E, c.I, v.params['E_anodic'], v.params['E_cathodic'])
     return {f'track_Ia_{curve}': ia, f'track_Ic_{curve}': ic}
@@ -1270,12 +1268,11 @@ def _track_compute(ctx, v, curve):
 
 PEAK_TRACK = MetricFamily(
     key='ptrack', label='Peak tracking at set potentials',
-    description='Follows the anodic and the cathodic peak through the cycles by the current at '
-                'the potential of each peak: the forward current at the anodic peak potential '
-                'and the backward current at the cathodic one. The potentials stay the same in '
-                'every cycle, so the columns show how the current at that place changes. Set '
-                'by hand, or learned from the file: the peaks around cycle X (alpha/gamma) and '
-                'of the last cycles (beta/beta).',
+    description='Follows a peak through the cycles by the current at its potential, which '
+                'stays the same in every cycle, so the columns show how the current at that '
+                'place changes. Set potentials (anodic and cathodic peak), or learned from the '
+                'file: the cathodic peak of gamma-NiOOH around cycle X and of beta-NiOOH at '
+                'the end.',
     curves=('raw', 'corr'),
     variants=[Variant('fixed', 'Set potentials',
                       params=dict(TRACK_E),
@@ -1286,21 +1283,21 @@ PEAK_TRACK = MetricFamily(
                           'E_cathodic': ParamSpec(
                               'Cathodic peak potential (V vs RHE)', 'number',
                               help='Backward-sweep current here: column track_Ic.')}),
-              Variant('learned', 'Learned potentials: alpha/gamma and beta/beta',
+              Variant('learned', 'Learned cathodic peaks: gamma and beta',
                       default_on=False, params=dict(TRACK_LEARN),
                       param_spec={
                           'ref_cycle': ParamSpec(
-                              'alpha/gamma cycle X', 'int',
-                              help='The anodic and the cathodic peak of this cycle are the '
-                                   'alpha/gamma couple (columns ..._ag); those of the last '
-                                   'cycle the beta/beta couple (..._bb). The peaks are those '
-                                   'of Peaks (its windows).'),
-                          'n_cycles': ParamSpec(
-                              'Cycles for each potential', 'int',
-                              help='1 (default): the peak of cycle X and of the last cycle. '
-                                   'More: the median peak potential of that many cycles around '
-                                   'X and of that many last cycles. A last cycle without the '
-                                   'peak (cut short) is skipped for the one before it.')})],
+                              'gamma cycle X', 'int',
+                              help='The cathodic (reduction) peak around this cycle is the '
+                                   'gamma peak (columns ..._gamma); the one at the end of the '
+                                   'file the beta peak (..._beta). Found as in Peaks (its '
+                                   'cathodic window).'),
+                          'pm': ParamSpec(
+                              '± cycles averaged', 'int', lo=0,
+                              help='The gamma potential is the mean over cycles X - k ... X + k, '
+                                   'the beta potential the mean over the last 2k + 1 cycles '
+                                   'that have the peak (a last cycle cut short is skipped). '
+                                   '0 = the single cycle.')})],
     compute=_track_compute, columns=_track_columns, default_on=False)
 
 
@@ -2167,8 +2164,9 @@ def parse_param(spec, text):
             n = int(text)
         except ValueError:
             raise ValueError("a whole number")
-        if n < 1:
-            raise ValueError("at least 1")
+        least = 1 if spec.lo is None else int(spec.lo)   # for 'int', lo is the least value
+        if n < least:
+            raise ValueError(f"at least {least}")
         return n
     if spec.kind == 'int_auto':
         if text == '':
