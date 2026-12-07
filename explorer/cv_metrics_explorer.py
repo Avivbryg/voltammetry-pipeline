@@ -229,14 +229,21 @@ LOADED_PARAMS = set()
 # ========== SECTION 3: TREE WIDGETS ==========
 class ParamTree(ttk.Frame):
     """
-    A simple tree widget for selecting parameter names.
-    Leaf nodes are the parameter strings (contain '_').
+    A tree widget for choosing parameter names: every parameter has a check
+    box (a click ticks or unticks it, in the Favorites folder too; the same
+    parameter is ticked wherever it appears). Ctrl / Shift click selects rows
+    without ticking, for the favorite buttons.
     Includes a "Favorites" section (persisted to disk) for quick access,
     plus a right-click menu / button to toggle favorites for the current
     selection.
     """
-    def __init__(self, parent):
+    BOX_OFF, BOX_ON = "\u2610 ", "\u2611 "
+
+    def __init__(self, parent, on_change=None):
         super().__init__(parent)
+        self.checked = set()        # ticked parameters
+        self.on_change = on_change  # called after the ticks change
+        self._items = {}            # parameter -> [tree rows showing it]
 
         self.tree = ttk.Treeview(self, show="tree", selectmode="extended")
         ysb = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
@@ -249,6 +256,8 @@ class ParamTree(ttk.Frame):
         self.tree.bind("<Button-3>", self._on_right_click)
         # Double click on a parameter -> quick toggle favorite
         self.tree.bind("<Double-Button-1>", self._on_double_click)
+        # Click on a parameter -> tick / untick it
+        self.tree.bind("<Button-1>", self._on_click, add="+")
 
         _PARAM_TREE_INSTANCES.append(self)
         self._build_tree()
@@ -260,13 +269,54 @@ class ParamTree(ttk.Frame):
             pass
         super().destroy()
 
+    def _leaf_text(self, p, unit="", star=True):
+        box = self.BOX_ON if p in self.checked else self.BOX_OFF
+        return box + (f"★ {p}" if star and p in FAVORITE_PARAMS else p) + (f"   [{unit}]" if unit else "")
+
+    def _add_leaf(self, parent, p, unit="", star=True):
+        iid = self.tree.insert(parent, "end", text=self._leaf_text(p, unit, star),
+                               values=(p, unit, int(star)))
+        self._items.setdefault(p, []).append(iid)
+
+    def _refresh_leaf(self, p):
+        for iid in self._items.get(p, []):
+            _p, unit, star = (list(self.tree.item(iid, "values")) + ["", 1])[:3]
+            self.tree.item(iid, text=self._leaf_text(p, unit, str(star) == "1"))
+
+    def _changed(self):
+        if self.on_change is not None:
+            self.on_change()
+
+    def set_checked(self, params, notify=True):
+        old = self.checked
+        self.checked = set(params)
+        for p in old ^ self.checked:
+            self._refresh_leaf(p)
+        if notify and old != self.checked:
+            self._changed()
+
+    def _on_click(self, event):
+        if event.state & 0x0005:        # Shift / Ctrl: select only (for favorites)
+            return
+        item = self.tree.identify_row(event.y)
+        if not item or self.tree.identify_region(event.x, event.y) not in ("tree", "cell"):
+            return
+        vals = self.tree.item(item, "values")
+        if not vals:
+            return
+        p = vals[0]
+        self.checked.symmetric_difference_update({p})
+        self._refresh_leaf(p)
+        self._changed()
+
     def _build_tree(self):
         self.tree.delete(*self.tree.get_children(""))
+        self._items = {}
 
         if FAVORITE_PARAMS:
             fav_id = self.tree.insert("", "end", text="★ Favorites", open=True)
             for p in sorted(FAVORITE_PARAMS):
-                self.tree.insert(fav_id, "end", text=p, values=(p,))
+                self._add_leaf(fav_id, p, _pc.unit_of(p) if _pc is not None else "", star=False)
 
         if _pc is not None and LOADED_PARAMS:
             tree, other = _pc.build_tree(sorted(LOADED_PARAMS))
@@ -277,14 +327,11 @@ class ParamTree(ttk.Frame):
                     for group, params in groups.items():
                         g_id = self.tree.insert(f_id, "end", text=group, open=False)
                         for p in params:
-                            u = _pc.unit_of(p)
-                            label = (f"★ {p}" if p in FAVORITE_PARAMS else p) + (f"   [{u}]" if u else "")
-                            self.tree.insert(g_id, "end", text=label, values=(p,))
+                            self._add_leaf(g_id, p, _pc.unit_of(p))
             if other:
                 o_id = self.tree.insert("", "end", text="Other columns", open=False)
                 for p in other:
-                    label = f"★ {p}" if p in FAVORITE_PARAMS else p
-                    self.tree.insert(o_id, "end", text=label, values=(p,))
+                    self._add_leaf(o_id, p)
             return
 
         for domain, groups in PARAM_TREE.items():
@@ -294,26 +341,25 @@ class ParamTree(ttk.Frame):
                 for subgroup, params in blocks.items():
                     sg_id = self.tree.insert(g_id, "end", text=subgroup, open=False)
                     for p in params:
-                        # Star-prefix params that are already favorited, so they're
-                        # recognizable wherever they show up in the tree (not just
-                        # inside the Favorites folder).
-                        label = f"★ {p}" if p in FAVORITE_PARAMS else p
-                        self.tree.insert(sg_id, "end", text=label, values=(p,))
+                        # starred where favorited, so they're recognizable
+                        # wherever they show up in the tree
+                        self._add_leaf(sg_id, p)
 
         if LOADED_EXTRA_PARAMS:
             other_id = self.tree.insert("", "end", text="Other columns", open=False)
             for p in sorted(LOADED_EXTRA_PARAMS):
-                label = f"★ {p}" if p in FAVORITE_PARAMS else p
-                self.tree.insert(other_id, "end", text=label, values=(p,))
+                self._add_leaf(other_id, p)
+
+    def _leaves(self, node=""):
+        for child in self.tree.get_children(node):
+            if self.tree.item(child, "values"):
+                yield child
+            yield from self._leaves(child)
 
     def get_selected_params(self) -> list:
-        # Leaf items always carry the real param name in "values"; the displayed
-        # text may have a "★ " prefix, so read from values, not text.
-        selected = []
-        for item in self.tree.selection():
-            vals = self.tree.item(item, "values")
-            if vals:
-                selected.append(vals[0])
+        """The ticked parameters, in tree order (Favorites first)."""
+        selected = [self.tree.item(i, "values")[0] for i in self._leaves()]
+        selected = [p for p in selected if p in self.checked]
         # de-duplicate (a param can appear both under Favorites and its normal spot)
         seen = set()
         out = []
@@ -325,16 +371,10 @@ class ParamTree(ttk.Frame):
 
     def clear_selection(self):
         self.tree.selection_remove(self.tree.selection())
+        self.set_checked(())
 
     def select_all_leaves(self):
-        leaves = []
-        def walk(node=""):
-            for child in self.tree.get_children(node):
-                if self.tree.item(child, "values"):
-                    leaves.append(child)
-                walk(child)
-        walk("")
-        self.tree.selection_set(leaves)
+        self.set_checked(self.tree.item(i, "values")[0] for i in self._leaves())
 
     def toggle_favorites_for_selection(self):
         """Toggle favorite status for every selected leaf param."""
@@ -835,6 +875,86 @@ class CVExplorer(tk.Tk):
         except Exception:
             pass
 
+    # ---------- automatic re-plot of every tab ----------
+    # A change of what a tab plots (parameters, experiments, modes, values)
+    # redraws that tab shortly after; a tab not in view is redrawn when shown.
+    AUTO_PLOT = {"pvc": "plot_params_vs_cycles", "sc": "plot_scatter",
+                 "corr": "plot_correlation_matrix", "tcorr": "plot_target_correlations"}
+    _quiet = None          # the tab being redrawn automatically (no pop-ups)
+
+    def _tab_key(self):
+        try:
+            cur = self.nb.select()
+        except Exception:
+            return None
+        for key, tab in (("pvc", "tab_params"), ("evc", "tab_exps"), ("sc", "tab_scatter"),
+                         ("corr", "tab_corr"), ("tcorr", "tab_tcorr")):
+            if str(getattr(self, tab, "")) == cur:
+                return key
+        return None
+
+    def _schedule_plot(self, key, *_):
+        if key == "evc":
+            self._evc_schedule_replot()
+            return
+        jobs = self.__dict__.setdefault("_plot_jobs", {})
+        dirty = self.__dict__.setdefault("_plot_dirty", set())
+        if self._tab_key() != key:
+            dirty.add(key)
+            return
+        if jobs.get(key) is not None:
+            try:
+                self.after_cancel(jobs[key])
+            except Exception:
+                pass
+        jobs[key] = self.after(150 if key in ("pvc", "sc") else 300, lambda: self._auto_plot(key))
+
+    def _auto_plot(self, key):
+        self.__dict__.setdefault("_plot_jobs", {})[key] = None
+        self.__dict__.setdefault("_plot_dirty", set()).discard(key)
+        self._quiet = key
+        try:
+            getattr(self, self.AUTO_PLOT[key])()
+        except Exception as e:
+            print(f"[WARN] automatic {key} plot: {e}")
+        finally:
+            self._quiet = None
+
+    def _on_tab_changed(self, _e=None):
+        key = self._tab_key()
+        if key in self.__dict__.get("_plot_dirty", set()):
+            self._schedule_plot(key)
+
+    def _note(self, kind, title, msg):
+        """A message box, or during an automatic redraw the message on the
+        emptied plot instead."""
+        key = self._quiet
+        if not key:
+            getattr(messagebox, kind)(title, msg)
+            return
+        ax, canvas = getattr(self, f"{key}_ax", None), getattr(self, f"{key}_canvas", None)
+        if ax is None:
+            return
+        for cb in ("_sc_cbar", "_corr_cbar"):
+            if key in cb and getattr(self, cb, None) is not None:
+                try:
+                    getattr(self, cb).remove()
+                except Exception:
+                    pass
+                setattr(self, cb, None)
+        if key == "corr":
+            self._corr_last_raw = None
+            self.corr_pairs_lb.delete(0, tk.END)
+        if key == "tcorr":
+            self._tcorr_last_series = None
+            self.tcorr_lb.delete(0, tk.END)
+        ax.clear()
+        ax.text(0.5, 0.5, msg, ha="center", va="center", wrap=True, color="#777777",
+                transform=ax.transAxes)
+        ax.set_xticks([]); ax.set_yticks([])
+        if canvas is not None:
+            canvas.draw_idle()
+
     def _evc_on_group_toggle(self):
         try:
             stems = self.evc_exp_tree.get_selected_stems() if hasattr(self, "evc_exp_tree") else []
@@ -1081,6 +1201,7 @@ class CVExplorer(tk.Tk):
         nb.add(self.tab_scatter, text="Scatter")
         nb.add(self.tab_corr, text="Correlation Matrix")
         nb.add(self.tab_tcorr, text="Target Correlations")
+        nb.bind("<<NotebookTabChanged>>", self._on_tab_changed, add="+")
 
     def _make_plot_area(self, parent: ttk.Frame):
         fig = Figure(figsize=(6, 4), dpi=110, constrained_layout=True)
@@ -1138,11 +1259,12 @@ class CVExplorer(tk.Tk):
         ttk.Label(left, text="Experiment").pack(anchor="w")
         self.pvc_exp_cb = ttk.Combobox(left, state="readonly", width=42)
         self.pvc_exp_cb.pack(anchor="w", pady=(0, 8))
-        self.pvc_exp_cb.bind("<<ComboboxSelected>>", lambda e: self._pvc_on_experiment_changed())
+        self.pvc_exp_cb.bind("<<ComboboxSelected>>",
+                             lambda e: (self._pvc_on_experiment_changed(), self._schedule_plot("pvc")))
         ttk.Button(left, text="Settings record…", command=self._show_record).pack(anchor="w", pady=(0, 8))
 
-        ttk.Label(left, text="Parameters (multi-select)").pack(anchor="w")
-        self.pvc_param_tree = ParamTree(left)
+        ttk.Label(left, text="Parameters (tick the boxes; double-click: favorite)").pack(anchor="w")
+        self.pvc_param_tree = ParamTree(left, on_change=lambda: self._schedule_plot("pvc"))
         self.pvc_param_tree.pack(anchor="w", fill=tk.BOTH, expand=True)
 
         btnrow = ttk.Frame(left)
@@ -1235,6 +1357,7 @@ class CVExplorer(tk.Tk):
         ttk.Label(left, text="Experiments (multi-select)").pack(anchor="w")
         self.sc_exp_tree = AnionExperimentTree(left)
         self.sc_exp_tree.pack(anchor="w", fill=tk.BOTH, expand=True)
+        self.sc_exp_tree.tree.bind("<<TreeviewSelect>>", lambda e: self._schedule_plot("sc"), add="+")
 
         btnrow = ttk.Frame(left)
         btnrow.pack(fill=tk.X, pady=(6, 0))
@@ -1255,6 +1378,10 @@ class CVExplorer(tk.Tk):
         self.sc_color_by = ttk.Combobox(left, state="readonly", width=22, values=["Experiment", "Anion", "Experiment type"])
         self.sc_color_by.pack(anchor="w", pady=(0, 8))
         self.sc_color_by.set("Experiment")
+        for w in (self.sc_x_cb, self.sc_y_cb, self.sc_mode, self.sc_color_by):
+            w.bind("<<ComboboxSelected>>", lambda e: self._schedule_plot("sc"), add="+")
+
+        self._add_norm_controls(left, "sc")
 
         self._add_style_controls(left, "sc", x_is_cycle=False, show_legend=True)
 
@@ -1287,11 +1414,13 @@ class CVExplorer(tk.Tk):
         self.corr_method = ttk.Combobox(left, state="readonly", width=34, values=["pearson", "spearman"])
         self.corr_method.pack(anchor="w", pady=(0, 8))
         self.corr_method.set("pearson")
+        for w in (self.corr_mode, self.corr_agg, self.corr_method):
+            w.bind("<<ComboboxSelected>>", lambda e: self._schedule_plot("corr"), add="+")
 
         ttk.Separator(left, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=8)
 
-        ttk.Label(left, text="Parameters (multi-select)").pack(anchor="w")
-        self.corr_param_tree = ParamTree(left)
+        ttk.Label(left, text="Parameters (tick the boxes; double-click: favorite)").pack(anchor="w")
+        self.corr_param_tree = ParamTree(left, on_change=lambda: self._schedule_plot("corr"))
         self.corr_param_tree.pack(anchor="w", fill=tk.BOTH, expand=False)
 
         btnrow = ttk.Frame(left)
@@ -1383,12 +1512,15 @@ class CVExplorer(tk.Tk):
         self.tcorr_method = ttk.Combobox(left, state="readonly", width=34, values=["pearson", "spearman"])
         self.tcorr_method.pack(anchor="w", pady=(0, 8))
         self.tcorr_method.set("pearson")
+        for w in (self.tcorr_mode, self.tcorr_agg, self.tcorr_method):
+            w.bind("<<ComboboxSelected>>", lambda e: self._schedule_plot("tcorr"), add="+")
 
         ttk.Separator(left, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=8)
 
         ttk.Label(left, text="Target parameter").pack(anchor="w")
         self.tcorr_target_cb = ttk.Combobox(left, state="readonly", width=34, values=[])
         self.tcorr_target_cb.pack(anchor="w", pady=(0, 8))
+        self.tcorr_target_cb.bind("<<ComboboxSelected>>", lambda e: self._schedule_plot("tcorr"))
 
         ttk.Checkbutton(
             left, text="Sort by |r| (strength)",
@@ -1677,6 +1809,13 @@ class CVExplorer(tk.Tk):
         if hasattr(self, "tcorr_target_cb"):
             keep = self.tcorr_target_cb.get() if self.tcorr_target_cb.get() in all_params else None
             set_combobox_values(self.tcorr_target_cb, all_params, keep=keep)
+        if hasattr(self, "nb"):
+            for key in self.AUTO_PLOT:
+                self._schedule_plot(key)
+        if getattr(self, "screening", None) is not None:
+            if self.nb.select() == str(self.screening.tab):
+                self.screening.refresh_targets()
+            self.screening.schedule()
 
     def _pvc_on_experiment_changed(self):
         stem = self.pvc_exp_cb.get()
@@ -1786,7 +1925,7 @@ class CVExplorer(tk.Tk):
         ref = tk.StringVar(value="50-80")
         setattr(self, f"{key}_norm_var", norm)
         setattr(self, f"{key}_ref_var", ref)
-        replot = self._evc_schedule_replot if key == "evc" else (lambda *_: None)
+        replot = lambda *_: self._schedule_plot(key)
         ttk.Radiobutton(box, text="absolute", value="absolute", variable=norm,
                         command=replot).pack(anchor="w", padx=6)
         row = ttk.Frame(box)
@@ -1796,6 +1935,7 @@ class CVExplorer(tk.Tk):
         ent = ttk.Entry(row, textvariable=ref, width=8)
         ent.pack(side=tk.LEFT, padx=(4, 0))
         ent.bind("<Return>", lambda e: replot())
+        ent.bind("<FocusOut>", lambda e: replot())
         ttk.Label(box, text="Each experiment against its own median over those cycles: "
                             "Δ in mV for potentials and widths, % for currents and charges.",
                   foreground="#666", wraplength=290).pack(anchor="w", padx=6, pady=(0, 4))
@@ -1850,12 +1990,12 @@ class CVExplorer(tk.Tk):
     def plot_params_vs_cycles(self):
         stem = self.pvc_exp_cb.get()
         if not stem or stem not in self.experiments:
-            messagebox.showwarning("No experiment", "Select an experiment.")
+            self._note("showwarning", "No experiment", "Select an experiment.")
             return
 
         params = self.pvc_param_tree.get_selected_params() if hasattr(self, "pvc_param_tree") else []
         if not params:
-            messagebox.showwarning("No parameters", "Select one or more parameters.")
+            self._note("showwarning", "No parameters", "Select one or more parameters.")
             return
 
         exp = self.experiments[stem]
@@ -1880,7 +2020,7 @@ class CVExplorer(tk.Tk):
             plotted += 1
 
         if plotted == 0:
-            messagebox.showinfo("Nothing to plot", "Selected parameters not found / empty in this experiment.")
+            self._note("showinfo", "Nothing to plot", "Selected parameters not found / empty in this experiment.")
             return
 
         # Auto title/labels
@@ -2089,16 +2229,17 @@ class CVExplorer(tk.Tk):
         x_param = self.sc_x_cb.get()
         y_param = self.sc_y_cb.get()
         if not x_param or not y_param:
-            messagebox.showwarning("Select parameters", "Choose X and Y parameters.")
+            self._note("showwarning", "Select parameters", "Choose X and Y parameters.")
             return
     
         stems = self.sc_exp_tree.get_selected_stems() if hasattr(self, "sc_exp_tree") else []
         if not stems:
-            messagebox.showwarning("No experiments", "Select one or more experiments.")
+            self._note("showwarning", "No experiments", "Select one or more experiments.")
             return
     
         mode = self.sc_mode.get()
         color_by = self.sc_color_by.get()
+        norm = self._norm_settings("sc")
     
         self.sc_ax.clear()
     
@@ -2128,9 +2269,15 @@ class CVExplorer(tk.Tk):
             if x_param not in df.columns or y_param not in df.columns:
                 continue
     
-            x = pd.to_numeric(df[x_param], errors="coerce")
-            y = pd.to_numeric(df[y_param], errors="coerce")
-            cyc = df["cycle"]
+            cyc_a = df["cycle"].to_numpy(dtype=float)
+            vals = []
+            for prm in (x_param, y_param):
+                v = pd.to_numeric(df[prm], errors="coerce").to_numpy(dtype=float)
+                if self.sc_hide_flagged_var.get():
+                    v[exp.flagged_mask(prm, cyc_a)] = np.nan
+                vals.append(pd.Series(self._transform(prm, cyc_a, v, *norm)))
+            x, y = vals
+            cyc = pd.Series(cyc_a)
     
             if mode == "Per cycle points":
                 m = x.notna() & y.notna()
@@ -2158,7 +2305,7 @@ class CVExplorer(tk.Tk):
             groups.setdefault(key, []).append((xs, ys, cs))
     
         if not groups:
-            messagebox.showinfo("Nothing to plot", "No matching data for the chosen parameters.")
+            self._note("showinfo", "Nothing to plot", "No matching data for the chosen parameters.")
             return
     
         # Group colors (keep existing logic)
@@ -2202,8 +2349,8 @@ class CVExplorer(tk.Tk):
     
         # Titles/labels via your auto system
         self._auto["sc"]["title"] = f"Scatter: {y_param} vs {x_param}"
-        self._auto["sc"]["xlabel"] = y_label_for_param(x_param)
-        self._auto["sc"]["ylabel"] = y_label_for_param(y_param)
+        self._auto["sc"]["xlabel"] = self._norm_ylabel(x_param, *norm)
+        self._auto["sc"]["ylabel"] = self._norm_ylabel(y_param, *norm)
     
         handles = []
         labels = []
@@ -2350,17 +2497,17 @@ class CVExplorer(tk.Tk):
 
         params = self.corr_param_tree.get_selected_params() if hasattr(self, "corr_param_tree") else []
         if not params:
-            messagebox.showwarning("No parameters", "Select one or more parameters.")
+            self._note("showwarning", "No parameters", "Select one or more parameters.")
             return
 
         stems = self._get_filtered_experiment_stems()
         if len(stems) < 1:
-            messagebox.showwarning("No experiments", "Load and select at least 1 experiment (after filtering).")
+            self._note("showwarning", "No experiments", "Load and select at least 1 experiment (after filtering).")
             return
 
         if mode == "Across experiments (aggregate cycles)":
             if len(stems) < 2:
-                messagebox.showwarning(
+                self._note("showwarning", 
                     "Need more experiments",
                     "This mode correlates across experiments (one row per experiment), so you need at least 2 experiments."
                 )
@@ -2401,7 +2548,7 @@ class CVExplorer(tk.Tk):
                 stack.append(sub)
 
             if not stack:
-                messagebox.showwarning("No data", "None of the selected parameters exist in the filtered experiments.")
+                self._note("showwarning", "No data", "None of the selected parameters exist in the filtered experiments.")
                 return
 
             mat = pd.concat(stack, axis=0, ignore_index=True)
@@ -2410,13 +2557,13 @@ class CVExplorer(tk.Tk):
         mat = mat.dropna(axis=0, how="all").dropna(axis=1, how="all")
 
         if mat.shape[0] < 2:
-            messagebox.showwarning("Not enough data", "Need at least 2 observations (rows/cycles) to compute correlation.")
+            self._note("showwarning", "Not enough data", "Need at least 2 observations (rows/cycles) to compute correlation.")
             return
 
         corr = mat.corr(method=method, min_periods=2)
 
         if corr.size == 0 or np.isnan(corr.values).all():
-            messagebox.showwarning(
+            self._note("showwarning", 
                 "Correlation undefined",
                 "Correlation is all NaN (not enough valid paired data, or parameters are constant / missing)."
             )
@@ -2430,12 +2577,12 @@ class CVExplorer(tk.Tk):
     def plot_target_correlations(self):
         target = self.tcorr_target_cb.get().strip() if hasattr(self, "tcorr_target_cb") else ""
         if not target:
-            messagebox.showwarning("No target", "Choose a target parameter.")
+            self._note("showwarning", "No target", "Choose a target parameter.")
             return
 
         stems = self._get_filtered_experiment_stems()
         if len(stems) < 1:
-            messagebox.showwarning("No experiments", "Load and select at least 1 experiment (after filtering).")
+            self._note("showwarning", "No experiments", "Load and select at least 1 experiment (after filtering).")
             return
 
         mode = self.tcorr_mode.get()
@@ -2444,12 +2591,12 @@ class CVExplorer(tk.Tk):
 
         all_params = self._all_numeric_params(stems)
         if target not in all_params:
-            messagebox.showwarning("Target not available", f"Target parameter '{target}' is not available in the current filtered set.")
+            self._note("showwarning", "Target not available", f"Target parameter '{target}' is not available in the current filtered set.")
             return
 
         if mode == "Across experiments (aggregate cycles)":
             if len(stems) < 2:
-                messagebox.showwarning(
+                self._note("showwarning", 
                     "Need more experiments",
                     "This mode correlates across experiments (one row per experiment), so you need at least 2 experiments."
                 )
@@ -2481,7 +2628,7 @@ class CVExplorer(tk.Tk):
                 if cols:
                     stack.append(df[cols].copy())
             if not stack:
-                messagebox.showwarning("No data", "No numeric parameters found in the filtered experiments.")
+                self._note("showwarning", "No data", "No numeric parameters found in the filtered experiments.")
                 return
             mat = pd.concat(stack, axis=0, ignore_index=True)
 
@@ -2489,14 +2636,14 @@ class CVExplorer(tk.Tk):
         mat = mat.dropna(axis=0, how="all")
 
         if target not in mat.columns:
-            messagebox.showwarning(
+            self._note("showwarning", 
                 "Target missing after stacking",
                 f"Target '{target}' was not found as a numeric column after building the matrix."
             )
             return
 
         if mat.shape[0] < 2:
-            messagebox.showwarning("Not enough data", "Need at least 2 observations to compute correlations.")
+            self._note("showwarning", "Not enough data", "Need at least 2 observations to compute correlations.")
             return
 
         tgt = mat[target]
@@ -2515,7 +2662,7 @@ class CVExplorer(tk.Tk):
 
         s = pd.Series(out).dropna()
         if s.empty:
-            messagebox.showwarning("No correlations", "All correlations are NaN (not enough paired data or constant values).")
+            self._note("showwarning", "No correlations", "All correlations are NaN (not enough paired data or constant values).")
             return
 
         self._tcorr_last_series = s

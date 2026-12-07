@@ -37,6 +37,9 @@ class ScreeningTab:
         self.summary = None
         self.long = None
         self.cross = None
+        self._job = None
+        self._quiet = False
+        self._ran = None          # the settings of the last run (see _signature)
         root = ttk.Frame(app.nb)
         self.tab = root
         app.nb.add(root, text=TAB_TEXT)
@@ -69,11 +72,11 @@ class ScreeningTab:
         ttk.Label(left, text="Values").pack(anchor='w', pady=(6, 0))
         self.norm = tk.StringVar(value='absolute')
         ttk.Radiobutton(left, text="absolute", value='absolute',
-                        variable=self.norm).pack(anchor='w')
+                        variable=self.norm, command=self.schedule).pack(anchor='w')
         nr = ttk.Frame(left)
         nr.pack(anchor='w', fill=tk.X)
         ttk.Radiobutton(nr, text="relative to cycles", value='normalized',
-                        variable=self.norm).pack(side=tk.LEFT)
+                        variable=self.norm, command=self.schedule).pack(side=tk.LEFT)
         self.ref = ttk.Entry(nr, width=9)
         self.ref.insert(0, "50-80")
         self.ref.pack(side=tk.LEFT, padx=(4, 0))
@@ -119,11 +122,47 @@ class ScreeningTab:
         self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
 
         app.nb.bind('<<NotebookTabChanged>>', self._on_tab, add='+')
+        # any change re-runs (the cycle boxes on Enter or when left)
+        for w in (self.target, self.method):
+            w.bind('<<ComboboxSelected>>', lambda e: self.schedule(), add='+')
+        for w in (self.cycles, self.pm, self.change, self.ref):
+            w.bind('<Return>', lambda e: self.schedule(), add='+')
+            w.bind('<FocusOut>', lambda e: self.schedule(), add='+')
+
+    def _signature(self):
+        return (tuple(self.app._get_filtered_experiment_stems()), len(self.app.experiments),
+                self.target.get(), self.method.get(), self.cycles.get(), self.pm.get(),
+                self.change.get(), self.norm.get(), self.ref.get())
+
+    def schedule(self, delay=300):
+        """Run again shortly, if the tab is in view and something changed."""
+        if self._job is not None:
+            self.app.after_cancel(self._job)
+        self._job = self.app.after(delay, self._auto_run)
+
+    def _auto_run(self):
+        self._job = None
+        if self.app.nb.select() != str(self.tab) or not self.app.experiments:
+            return
+        if self._signature() == self._ran:
+            return
+        self._quiet = True
+        try:
+            self.run()
+        finally:
+            self._quiet = False
+
+    def _msg(self, kind, text):
+        if self._quiet:
+            self.status.config(text=text)
+        else:
+            getattr(messagebox, kind)("Screening", text)
 
     # ---------------- data ----------------
     def _on_tab(self, _e=None):
         if self.app.nb.select() == str(self.tab):
             self.refresh_targets()
+            self.schedule(50)
 
     def refresh_targets(self):
         stems = self.app._get_filtered_experiment_stems()
@@ -160,7 +199,7 @@ class ScreeningTab:
             target = self.target.get()
         df = self._long_table()
         if df is None or not target:
-            messagebox.showwarning("Screening", "Load experiments first (a results folder).")
+            self._msg('showwarning', "Load experiments first (a results folder).")
             return
         try:
             cycles = _ints(self.cycles.get())
@@ -168,12 +207,16 @@ class ScreeningTab:
             n1, n2 = _ints(self.change.get())[:2]
             ref = tuple(_ints(self.ref.get().replace('-', ',')))[:2]
         except Exception:
-            messagebox.showerror("Screening", "Check the cycle numbers (N, ±, N1/N2, reference).")
+            self._msg('showerror', "Check the cycle numbers (N, ±, N1/N2, reference).")
             return
         params = [p for p in sc.param_columns(df)]
         if target not in params:
-            messagebox.showerror("Screening", f"'{target}' has no values in these experiments.")
+            self._msg('showerror', f"'{target}' has no values in these experiments.")
             return
+        self._ran = self._signature()
+        prev = self.tree.selection()
+        prev = tuple(self.summary.loc[int(prev[0]), ['group', 'param']]) if (
+            prev and self.summary is not None) else None
         normalized = self.norm.get() == 'normalized'
         if normalized:
             df = sc.normalize(df, ref=ref, params=params)
@@ -191,6 +234,11 @@ class ScreeningTab:
         self.scatter_n['values'] = cycles
         self.scatter_n.set(str(cycles[len(cycles) // 2]))
         self._fill_table(s, cycles)
+        if prev is not None:          # the row shown before, if it is still there
+            hit = s.index[(s['group'] == prev[0]) & (s['param'] == prev[1])]
+            if len(hit):
+                self.tree.selection_set(str(hit[0]))
+                self.tree.see(str(hit[0]))
         groups = ', '.join(f"{g} ({cross[(cross['group'] == g)]['n'].max()} exp.)"
                            for g in sorted(cross['group'].unique()))
         self.status.config(text=f"{len(params) - 1} parameters × {len(cycles)} cycles; "
