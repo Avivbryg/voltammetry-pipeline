@@ -1085,6 +1085,8 @@ class CVExplorer(tk.Tk):
         if key == "tcorr":
             self._tcorr_last_series = None
             self.tcorr_lb.delete(0, tk.END)
+        if key in ("pvc", "evc"):
+            self._drop_twin(key)
         ax.clear()
         ax.text(0.5, 0.5, msg, ha="center", va="center", wrap=True, color="#777777",
                 transform=ax.transAxes)
@@ -1202,10 +1204,10 @@ class CVExplorer(tk.Tk):
         # Disable offset text
         self._disable_offset(ax)
 
-        # Experiments vs Cycles: the right-hand axis of a second unit
-        ax2 = getattr(self, "evc_ax2", None) if tabkey == "evc" else None
+        # Params / Experiments vs Cycles: the right-hand axis of a second unit
+        ax2 = getattr(self, f"{tabkey}_ax2", None) if tabkey in ("pvc", "evc") else None
         if ax2 is not None:
-            ax2.set_ylabel(self._auto.get("evc", {}).get("ylabel2", ""),
+            ax2.set_ylabel(self._auto.get(tabkey, {}).get("ylabel2", ""),
                            fontsize=int(self.fs_label.get()))
             ax2.tick_params(axis="both", which="both", labelsize=int(self.fs_ticks.get()))
             if self._minor_enabled(tabkey):
@@ -2254,52 +2256,79 @@ class CVExplorer(tk.Tk):
         exp = self.experiments[stem]
         df = exp.df
 
+        self._drop_twin("pvc")
         self.pvc_ax.clear()
         x = df["cycle"].values.astype(int)  # force integer cycle
+        norm = self._norm_settings("pvc")
 
-        plotted = 0
-        for p in params:
-            if p not in df.columns:
-                continue
+        # one axis per unit: the first unit on the left, a second on the right;
+        # with three or more units everything shares the left axis
+        drawn = [p for p in params if p in df.columns]
+        units = []
+        for p in drawn:
+            u = self._evc_unit(p, norm)
+            if u not in units:
+                units.append(u)
+        if len(units) == 2:
+            self.pvc_ax2 = self.pvc_ax.twinx()
+        ax_of = {p: (self.pvc_ax2 if self.pvc_ax2 is not None and self._evc_unit(p, norm) == units[1]
+                     else self.pvc_ax) for p in drawn}
+
+        plotted = []
+        for k, p in enumerate(drawn):
             y = pd.to_numeric(df[p], errors="coerce").values.astype(float)
             if self.pvc_hide_flagged_var.get():
                 y[exp.flagged_mask(p, x)] = np.nan
-            y = self._transform(p, x, y, *self._norm_settings("pvc"))
+            y = self._transform(p, x, y, *norm)
             m = ~np.isnan(y)
             if not np.any(m):
                 continue
-            # dots only:
-            self.pvc_ax.scatter(x[m], y[m], label=label_with_unit(p), s=18, alpha=0.9)
-            plotted += 1
+            # dots only; one colour per parameter, on both axes
+            side = " (right axis)" if ax_of[p] is not self.pvc_ax else ""
+            name = label_with_unit(p) if norm[0] != "relative" else pn.name(p)
+            ax_of[p].scatter(x[m], y[m], label=name + side, s=18, alpha=0.9,
+                             color=f"C{k % 10}", marker="o" if not side else "s")
+            plotted.append(p)
 
-        if plotted == 0:
+        if not plotted:
+            self._drop_twin("pvc")
             self._note("showinfo", "Nothing to plot", "Selected parameters not found / empty in this experiment.")
             return
 
+        left = [p for p in plotted if ax_of[p] is self.pvc_ax]
+        right = [p for p in plotted if ax_of[p] is not self.pvc_ax]
+        if self.pvc_ax2 is not None and not right:
+            self._drop_twin("pvc")
+
         fixed = self.pvc_fixed_y.get()
         if fixed != self.PVC_FIXED_Y[0]:
-            norm = self._norm_settings("pvc")
             types = {exp.experimenttype} if fixed == self.PVC_FIXED_Y[1] else None
-            lims = [self._evc_global_ylim(p, types,
-                                          norm=norm if norm[0] == "relative" else None)
-                    for p in params if p in df.columns]
-            lims = [l for l in lims if l is not None]
-            if lims:
-                self.pvc_ax.set_ylim(min(l[0] for l in lims), max(l[1] for l in lims))
+            for ax, ps in ((self.pvc_ax, left), (self.pvc_ax2, right)):
+                if ax is None or not ps:
+                    continue
+                lims = [self._evc_global_ylim(p, types,
+                                              norm=norm if norm[0] == "relative" else None)
+                        for p in ps]
+                lims = [l for l in lims if l is not None]
+                if lims:
+                    ax.set_ylim(min(l[0] for l in lims), max(l[1] for l in lims))
 
-        # Auto title/labels
+        # Auto title/labels: the y axis named after its parameter(s)
         self._auto["pvc"]["title"] = exp.label()
         self._auto["pvc"]["xlabel"] = "Cycle"
-        _mode, _ref = self._norm_settings("pvc")
-        drawn = [p for p in params if p in df.columns]
-        units = {self._evc_unit(p, (_mode, _ref)) for p in drawn}
-        if len(units) == 1:      # one quantity: name it (and the Appendix can line it up)
-            self._auto["pvc"]["ylabel"] = self._evc_axis_label(drawn, units.pop(), (_mode, _ref))
+        if len(units) > 2:
+            self._auto["pvc"]["ylabel"] = ("Value" if norm[0] != "relative" else
+                                           f"Δ mV (potentials) / % (others) vs cycles {norm[1][0]}-{norm[1][1]}")
         else:
-            self._auto["pvc"]["ylabel"] = ("Value" if _mode != "relative" else
-                                           f"Δ mV (potentials) / % (others) vs cycles {_ref[0]}-{_ref[1]}")
+            self._auto["pvc"]["ylabel"] = self._evc_axis_label(left, units[0], norm) if left else ""
+        self._auto["pvc"]["ylabel2"] = (self._evc_axis_label(right, units[1], norm)
+                                        if right and self.pvc_ax2 is not None else "")
 
-        self._pvc_legend_hl = self.pvc_ax.get_legend_handles_labels()
+        handles, labels = self.pvc_ax.get_legend_handles_labels()
+        if self.pvc_ax2 is not None:
+            h2, l2 = self.pvc_ax2.get_legend_handles_labels()
+            handles, labels = handles + h2, labels + l2
+        self._pvc_legend_hl = (handles, labels)
         self.pvc_ax.grid(True, alpha=0.25)
         
         self.pvc_canvas.draw_idle()
@@ -2375,14 +2404,18 @@ class CVExplorer(tk.Tk):
         pad = span * pad_frac if span > 0 else (abs(hi) * 0.05 or 1.0)
         return lo - pad, hi + pad
 
-    def _evc_drop_twin(self):
-        ax2 = getattr(self, "evc_ax2", None)
+    def _drop_twin(self, key):
+        """Remove the right-hand axis of a tab ('pvc' / 'evc'), if there is one."""
+        ax2 = getattr(self, f"{key}_ax2", None)
         if ax2 is not None:
             try:
                 ax2.remove()
             except Exception:
                 pass
-        self.evc_ax2 = None
+        setattr(self, f"{key}_ax2", None)
+
+    def _evc_drop_twin(self):
+        self._drop_twin("evc")
 
     def _evc_unit(self, param, norm):
         if norm[0] == "relative":
