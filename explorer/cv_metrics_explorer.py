@@ -1186,6 +1186,8 @@ class CVExplorer(tk.Tk):
         if title:
             ax.set_title(title, fontsize=int(self.fs_title.get()))
         ax.set_xlabel(xlabel, fontsize=int(self.fs_label.get()))
+        if tabkey in ("pvc", "evc"):     # a long title: more lines, not cut off
+            ylabel = fit_axis_label(ylabel, ax.figure, int(self.fs_label.get()))
         ax.set_ylabel(ylabel, fontsize=int(self.fs_label.get()))
 
         # Tick sizes
@@ -1226,7 +1228,8 @@ class CVExplorer(tk.Tk):
         # Params / Experiments vs Cycles: the right-hand axis of a second unit
         ax2 = getattr(self, f"{tabkey}_ax2", None) if tabkey in ("pvc", "evc") else None
         if ax2 is not None:
-            ax2.set_ylabel(self._auto.get(tabkey, {}).get("ylabel2", ""),
+            ax2.set_ylabel(fit_axis_label(self._auto.get(tabkey, {}).get("ylabel2", ""),
+                                          ax.figure, int(self.fs_label.get())),
                            fontsize=int(self.fs_label.get()))
             ax2.tick_params(axis="both", which="both", labelsize=int(self.fs_ticks.get()))
             if self._minor_enabled(tabkey):
@@ -1488,6 +1491,9 @@ class CVExplorer(tk.Tk):
         ttk.Button(left, text="Plot", command=self.plot_params_vs_cycles).pack(anchor="w", pady=(6, 0))
 
         self.pvc_fig, self.pvc_ax, self.pvc_canvas = self._make_plot_area(right)
+        # the window resized: wrap the y-axis titles to the new height
+        self.pvc_canvas.mpl_connect("resize_event", lambda e: self._apply_style_to_one(
+            "pvc", self.pvc_ax, self.pvc_canvas, x_is_cycle=True))
         return root
 
     def _build_tab_exps_vs_cycles(self, nb: ttk.Notebook):
@@ -1544,6 +1550,8 @@ class CVExplorer(tk.Tk):
         ttk.Button(left, text="Plot", command=self.plot_experiments_vs_cycles).pack(anchor="w", pady=(6, 0))
 
         self.evc_fig, self.evc_ax, self.evc_canvas = self._make_plot_area(right)
+        self.evc_canvas.mpl_connect("resize_event", lambda e: self._apply_style_to_one(
+            "evc", self.evc_ax, self.evc_canvas, x_is_cycle=True))
         return root
 
     def _build_tab_scatter(self, nb: ttk.Notebook):
@@ -2514,7 +2522,7 @@ class CVExplorer(tk.Tk):
     def _evc_axis_label(self, params, unit, norm):
         if len(params) == 1:
             return self._norm_ylabel(params[0], *norm)
-        names = ", ".join(pn.name(p) for p in params)
+        names = " · ".join(pn.name(p) for p in params)
         if norm[0] == "relative":
             ref = norm[1]
             u = (f"Δ mV vs cycles {ref[0]}-{ref[1]}" if unit == "mV"
@@ -3310,6 +3318,32 @@ def _wrap_title(text, width_in, fontsize):
     return "\n".join(lines)
 
 
+def fit_axis_label(text, fig, fontsize, share=0.8):
+    """A y-axis title broken into lines that fit the figure's height (the
+    axis is about `share` of it); the lines the user typed are kept."""
+    if not text:
+        return text
+    n = max(12, int(fig.get_figheight() * share * 72.0 / (max(float(fontsize), 1.0) * 0.58)))
+    out = []
+    for line in str(text).split("\n"):
+        # break between parameters (after a " · ") where possible, and
+        # inside a name only when it is longer than a line by itself
+        cur = ""
+        for part in re.split(r"(?<=·) ", line):
+            if cur and len(cur) + 1 + len(part) > n:
+                out.append(cur)
+                cur = ""
+            cand = f"{cur} {part}" if cur else part
+            if len(cand) > n:
+                pieces = textwrap.wrap(cand, n, break_long_words=False) or [""]
+                out.extend(pieces[:-1])
+                cur = pieces[-1]
+            else:
+                cur = cand
+        out.append(cur)
+    return "\n".join(out)
+
+
 def _scale_fig_fonts(fig, scale):
     """Multiply every font size in the figure by `scale`."""
     if abs(scale - 1.0) < 1e-9:
@@ -3396,6 +3430,10 @@ def render_panel_image(fig_bytes, title, w_px, h_px, dpi, font_scale, lims=None)
     fig.set_facecolor("white")
 
     _scale_fig_fonts(fig, font_scale)
+    for ax in _data_axes(fig):           # y titles wrapped again to the panel height
+        lab = ax.yaxis.label
+        if lab.get_text():
+            lab.set_text(fit_axis_label(lab.get_text().replace("\n", " "), fig, lab.get_fontsize()))
 
     if fig.axes:
         main = fig.axes[0]
