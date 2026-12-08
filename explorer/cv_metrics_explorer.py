@@ -24,6 +24,7 @@ Tabs:
 Dependencies: Python 3.9+ with Tkinter, pandas, numpy, matplotlib, pillow
 """
 
+import datetime
 import math
 import os
 import re
@@ -880,6 +881,24 @@ def set_combobox_values(cb: ttk.Combobox, values: list, keep=None):
 
 
 # ========== SECTION 8: MAIN APP ==========
+def safe_file_name(text, most=150):
+    """text without the characters a Windows file name cannot hold."""
+    text = re.sub(r'[\\/:*?"<>|\r\n\t]+', "-", text)
+    text = re.sub(r"\s+", "_", text)
+    text = re.sub(r"[-_]{2,}", lambda m: "_" if "_" in m[0] else "-", text).strip(" ._-")
+    return text[:most].rstrip(" ._-") or "figure"
+
+
+def unique_file_name(folder, stem, ext):
+    """stem + ext, or stem_2 + ext, ... if that file is already in folder."""
+    if not folder:
+        return stem + ext
+    name, k = stem + ext, 2
+    while os.path.exists(os.path.join(folder, name)):
+        name, k = f"{stem}_{k}{ext}", k + 1
+    return name
+
+
 class CVExplorer(tk.Tk):
     def __init__(self, paths=None):
         """paths: CSV files and/or folders to load at start (from the command
@@ -1919,25 +1938,95 @@ class CVExplorer(tk.Tk):
             "Correlation Matrix": ("corr_fig",),
             "Target Correlations": ("tcorr_fig",),
         }
-        fig_name = mapping.get(tab, ("pvc_fig",))[0]
-        fig = getattr(self, fig_name, None)
+        scr = getattr(self, "screening", None)
+        if scr is not None and self.nb.select() == str(scr.tab):
+            fig, key = scr.fig, "screening"
+        else:
+            fig_name = mapping.get(tab, ("pvc_fig",))[0]
+            fig = getattr(self, fig_name, None)
+            key = {"pvc_fig": "pvc", "evc_fig": "evc", "sc_fig": "sc",
+                   "corr_fig": "corr", "tcorr_fig": "tcorr"}[fig_name]
         if fig is None:
             return
-    
-        suggested = ""
+
         try:
-            suggested = re.sub(r'[\\/:*?"<>|\r\n]+', " ", fig.axes[0].get_title()).strip(" ._")[:100]
+            suggested = self.suggest_figure_name(key)
         except Exception:
-            pass
+            suggested = "figure_" + datetime.date.today().isoformat()
+        folder = load_config().get("last_save_folder")
+        folder = folder if folder and os.path.isdir(folder) else None
         path = filedialog.asksaveasfilename(
             defaultextension=".png",
-            initialfile=suggested or "figure",
+            initialdir=folder,
+            initialfile=unique_file_name(folder, suggested, ".png"),
             filetypes=[("PNG", "*.png"), ("PDF", "*.pdf"), ("SVG", "*.svg"), ("All files", "*.*")]
         )
         if not path:
             return
-    
+
         fig.savefig(path, bbox_inches="tight", pad_inches=0.25, dpi=300)
+        cfg = load_config()
+        cfg["last_save_folder"] = os.path.dirname(path)
+        save_config(cfg)
+
+    # ---------- the file name offered when a figure is saved ----------
+    def _fn_scope(self, stems=None):
+        """Anion(s) and experiment type(s) of the plotted experiments, for a
+        file name: the filters when set, otherwise the experiments."""
+        exps = [self.experiments[s] for s in (stems or []) if s in self.experiments]
+        fa, ft = self.filter_anion.get(), self.filter_type.get()
+        an = [fa] if fa and fa != "All" else sorted({e.anion for e in exps if e.anion != "Unknown"})
+        ty = [ft] if ft and ft != "All" else sorted({e.experimenttype for e in exps
+                                                    if e.experimenttype != "Unknown"})
+        parts = []
+        if an:
+            parts.append("-".join(an) if len(an) <= 3 else f"{len(an)}anions")
+        if ty:
+            parts.append("-".join(ty) if len(ty) <= 2 else f"{len(ty)}types")
+        return parts
+
+    @staticmethod
+    def _fn_params(params, most=3):
+        return "+".join(params) if len(params) <= most else f"{len(params)}params"
+
+    def suggest_figure_name(self, key):
+        """A file name (no extension) that says what the figure shows, e.g.
+        EvC_anodic_E_raw+cathodic_E_raw_Nitrate-Carbonate_ACT_rel_2026-12-08."""
+        parts = []
+        if key == "pvc":
+            parts = ["PvC", self.pvc_exp_cb.get(),
+                     self._fn_params(self.pvc_param_tree.get_selected_params())]
+            if self._norm_settings("pvc")[0] == "relative":
+                parts.append("rel")
+        elif key == "evc":
+            stems = self.evc_exp_tree.get_selected_stems()
+            parts = ["EvC", self._fn_params(self._evc_current_params())] + self._fn_scope(stems)
+            if self._norm_settings("evc")[0] == "relative":
+                parts.append("rel")
+            if self.evc_anion_mean_var.get():
+                parts.append("median")
+        elif key == "sc":
+            stems = self.sc_exp_tree.get_selected_stems()
+            parts = ["Scatter", f"{pn.cb_get(self.sc_y_cb)}_vs_{pn.cb_get(self.sc_x_cb)}"] + \
+                self._fn_scope(stems)
+            if self._norm_settings("sc")[0] == "relative":
+                parts.append("rel")
+        elif key == "corr":
+            n = len(self.corr_param_tree.get_selected_params())
+            parts = ["CorrMatrix", f"{n}params", self.corr_method.get()] + \
+                self._fn_scope(self._get_filtered_experiment_stems())
+        elif key == "tcorr":
+            parts = ["TargetCorr", pn.cb_get(self.tcorr_target_cb), self.tcorr_method.get()] + \
+                self._fn_scope(self._get_filtered_experiment_stems())
+        elif key == "screening":
+            scr = self.screening
+            sel = scr.tree.selection()
+            row = scr.summary.loc[int(sel[0])] if sel and scr.summary is not None else None
+            parts = ["Screening", pn.cb_get(scr.target)]
+            if row is not None:
+                parts += ["vs", str(row["param"]), str(row["group"])]
+        parts.append(datetime.date.today().isoformat())
+        return safe_file_name("_".join(str(x) for x in parts if x))
 
 
     # ========== SECTION 11: FILTERING + LISTS ==========
@@ -3638,8 +3727,12 @@ class AppendixPage:
         if not self.panels:
             messagebox.showinfo("Nothing to save", "Send at least one graph to the appendix page first.")
             return
+        folder = load_config().get("last_save_folder")
+        folder = folder if folder and os.path.isdir(folder) else None
         path = filedialog.asksaveasfilename(
-            defaultextension=".png", initialfile="appendix_page.png",
+            defaultextension=".png", initialdir=folder,
+            initialfile=unique_file_name(
+                folder, f"Appendix_{len(self.panels)}graphs_{datetime.date.today().isoformat()}", ".png"),
             filetypes=[("PNG", "*.png"), ("PDF (all pages in one file)", "*.pdf"),
                        ("JPEG", "*.jpg"), ("TIFF", "*.tif"), ("All files", "*.*")]
         )
