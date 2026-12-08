@@ -962,7 +962,7 @@ class CVExplorer(tk.Tk):
         # empty string => "auto"
         self.pvc_title_var  = tk.StringVar(value="")
         self.pvc_xlabel_var = tk.StringVar(value="Cycle")
-        self.pvc_ylabel_var = tk.StringVar(value="Value")
+        self.pvc_ylabel_var = tk.StringVar(value="")
         self.pvc_minor_var  = tk.BooleanVar(value=False)
 
         self.evc_title_var  = tk.StringVar(value="")
@@ -1104,6 +1104,8 @@ class CVExplorer(tk.Tk):
         if key == "tcorr":
             self._tcorr_last_series = None
             self.tcorr_lb.delete(0, tk.END)
+        if key in ("pvc", "evc"):
+            self._drop_twin(key)
         ax.clear()
         ax.text(0.5, 0.5, msg, ha="center", va="center", wrap=True, color="#777777",
                 transform=ax.transAxes)
@@ -1221,10 +1223,10 @@ class CVExplorer(tk.Tk):
         # Disable offset text
         self._disable_offset(ax)
 
-        # Experiments vs Cycles: the right-hand axis of a second unit
-        ax2 = getattr(self, "evc_ax2", None) if tabkey == "evc" else None
+        # Params / Experiments vs Cycles: the right-hand axis of a second unit
+        ax2 = getattr(self, f"{tabkey}_ax2", None) if tabkey in ("pvc", "evc") else None
         if ax2 is not None:
-            ax2.set_ylabel(self._auto.get("evc", {}).get("ylabel2", ""),
+            ax2.set_ylabel(self._auto.get(tabkey, {}).get("ylabel2", ""),
                            fontsize=int(self.fs_label.get()))
             ax2.tick_params(axis="both", which="both", labelsize=int(self.fs_ticks.get()))
             if self._minor_enabled(tabkey):
@@ -1440,6 +1442,8 @@ class CVExplorer(tk.Tk):
         return container, inner
 
     # ========== SECTION 9: TABS ==========
+    PVC_FIXED_Y = ("off", "same experiment type", "all loaded experiments")
+
     def _build_tab_params_vs_cycles(self, nb: ttk.Notebook):
         root = ttk.Frame(nb)
         left_container, left = self._make_scrollable_left(root)
@@ -1463,6 +1467,19 @@ class CVExplorer(tk.Tk):
         ttk.Button(btnrow, text="Select all", command=self.pvc_param_tree.select_all_leaves).pack(side=tk.LEFT)
         ttk.Button(btnrow, text="Clear", command=self.pvc_param_tree.clear_selection).pack(side=tk.LEFT, padx=(6, 0))
         ttk.Button(btnrow, text="★ Toggle favorite", command=self.pvc_param_tree.toggle_favorites_for_selection).pack(side=tk.LEFT, padx=(6, 0))
+
+        fy = ttk.Frame(left)
+        fy.pack(anchor="w", fill=tk.X, pady=(8, 0))
+        ttk.Label(fy, text="Fixed Y range").pack(side=tk.LEFT)
+        self.pvc_fixed_y = ttk.Combobox(fy, state="readonly", width=24, values=self.PVC_FIXED_Y)
+        self.pvc_fixed_y.set(self.PVC_FIXED_Y[0])
+        self.pvc_fixed_y.pack(side=tk.LEFT, padx=(6, 0))
+        self.pvc_fixed_y.bind("<<ComboboxSelected>>", lambda e: self._schedule_plot("pvc"))
+        ttk.Label(
+            left, text="(from the lowest to the highest value of the ticked parameters among the "
+                       "loaded files, so every experiment is drawn on the same scale)",
+            foreground="#666", wraplength=300
+        ).pack(anchor="w")
 
         self._add_norm_controls(left, "pvc")
 
@@ -2328,36 +2345,79 @@ class CVExplorer(tk.Tk):
         exp = self.experiments[stem]
         df = exp.df
 
+        self._drop_twin("pvc")
         self.pvc_ax.clear()
         x = df["cycle"].values.astype(int)  # force integer cycle
+        norm = self._norm_settings("pvc")
 
-        plotted = 0
-        for p in params:
-            if p not in df.columns:
-                continue
+        # one axis per unit: the first unit on the left, a second on the right;
+        # with three or more units everything shares the left axis
+        drawn = [p for p in params if p in df.columns]
+        units = []
+        for p in drawn:
+            u = self._evc_unit(p, norm)
+            if u not in units:
+                units.append(u)
+        if len(units) == 2:
+            self.pvc_ax2 = self.pvc_ax.twinx()
+        ax_of = {p: (self.pvc_ax2 if self.pvc_ax2 is not None and self._evc_unit(p, norm) == units[1]
+                     else self.pvc_ax) for p in drawn}
+
+        plotted = []
+        for k, p in enumerate(drawn):
             y = pd.to_numeric(df[p], errors="coerce").values.astype(float)
             if self.pvc_hide_flagged_var.get():
                 y[exp.flagged_mask(p, x)] = np.nan
-            y = self._transform(p, x, y, *self._norm_settings("pvc"))
+            y = self._transform(p, x, y, *norm)
             m = ~np.isnan(y)
             if not np.any(m):
                 continue
-            # dots only:
-            self.pvc_ax.scatter(x[m], y[m], label=label_with_unit(p), s=18, alpha=0.9)
-            plotted += 1
+            # dots only; one colour per parameter, on both axes
+            side = " (right axis)" if ax_of[p] is not self.pvc_ax else ""
+            name = label_with_unit(p) if norm[0] != "relative" else pn.name(p)
+            ax_of[p].scatter(x[m], y[m], label=name + side, s=18, alpha=0.9,
+                             color=f"C{k % 10}", marker="o" if not side else "s")
+            plotted.append(p)
 
-        if plotted == 0:
+        if not plotted:
+            self._drop_twin("pvc")
             self._note("showinfo", "Nothing to plot", "Selected parameters not found / empty in this experiment.")
             return
 
-        # Auto title/labels
+        left = [p for p in plotted if ax_of[p] is self.pvc_ax]
+        right = [p for p in plotted if ax_of[p] is not self.pvc_ax]
+        if self.pvc_ax2 is not None and not right:
+            self._drop_twin("pvc")
+
+        fixed = self.pvc_fixed_y.get()
+        if fixed != self.PVC_FIXED_Y[0]:
+            types = {exp.experimenttype} if fixed == self.PVC_FIXED_Y[1] else None
+            for ax, ps in ((self.pvc_ax, left), (self.pvc_ax2, right)):
+                if ax is None or not ps:
+                    continue
+                lims = [self._evc_global_ylim(p, types,
+                                              norm=norm if norm[0] == "relative" else None)
+                        for p in ps]
+                lims = [l for l in lims if l is not None]
+                if lims:
+                    ax.set_ylim(min(l[0] for l in lims), max(l[1] for l in lims))
+
+        # Auto title/labels: the y axis named after its parameter(s)
         self._auto["pvc"]["title"] = exp.label()
         self._auto["pvc"]["xlabel"] = "Cycle"
-        _mode, _ref = self._norm_settings("pvc")
-        self._auto["pvc"]["ylabel"] = ("Value" if _mode != "relative" else
-                                       f"Δ mV (potentials) / % (others) vs cycles {_ref[0]}-{_ref[1]}")
+        if len(units) > 2:
+            self._auto["pvc"]["ylabel"] = ("Value" if norm[0] != "relative" else
+                                           f"Δ mV (potentials) / % (others) vs cycles {norm[1][0]}-{norm[1][1]}")
+        else:
+            self._auto["pvc"]["ylabel"] = self._evc_axis_label(left, units[0], norm) if left else ""
+        self._auto["pvc"]["ylabel2"] = (self._evc_axis_label(right, units[1], norm)
+                                        if right and self.pvc_ax2 is not None else "")
 
-        self._pvc_legend_hl = self.pvc_ax.get_legend_handles_labels()
+        handles, labels = self.pvc_ax.get_legend_handles_labels()
+        if self.pvc_ax2 is not None:
+            h2, l2 = self.pvc_ax2.get_legend_handles_labels()
+            handles, labels = handles + h2, labels + l2
+        self._pvc_legend_hl = (handles, labels)
         self.pvc_ax.grid(True, alpha=0.25)
         
         self.pvc_canvas.draw_idle()
@@ -2433,14 +2493,18 @@ class CVExplorer(tk.Tk):
         pad = span * pad_frac if span > 0 else (abs(hi) * 0.05 or 1.0)
         return lo - pad, hi + pad
 
-    def _evc_drop_twin(self):
-        ax2 = getattr(self, "evc_ax2", None)
+    def _drop_twin(self, key):
+        """Remove the right-hand axis of a tab ('pvc' / 'evc'), if there is one."""
+        ax2 = getattr(self, f"{key}_ax2", None)
         if ax2 is not None:
             try:
                 ax2.remove()
             except Exception:
                 pass
-        self.evc_ax2 = None
+        setattr(self, f"{key}_ax2", None)
+
+    def _evc_drop_twin(self):
+        self._drop_twin("evc")
 
     def _evc_unit(self, param, norm):
         if norm[0] == "relative":
@@ -3273,9 +3337,60 @@ def _scale_fig_fonts(fig, scale):
                 ax.tick_params(axis=name, which="both", labelsize=size * scale)
 
 
-def render_panel_image(fig_bytes, title, w_px, h_px, dpi, font_scale):
-    """Un-pickle a stored figure, resize it to the panel size, return RGB array."""
+def _data_axes(fig):
+    """The plotting axes of a figure (not its colour bars), in order."""
+    return [a for a in fig.axes if a.get_label() != "<colorbar>"]
+
+
+def axes_info(fig):
+    """[{"x", "y" (labels), "xlim", "ylim"}] of the plotting axes."""
+    return [{"x": a.get_xlabel(), "y": a.get_ylabel(),
+             "xlim": tuple(a.get_xlim()), "ylim": tuple(a.get_ylim())} for a in _data_axes(fig)]
+
+
+# graphs whose axes can be lined up (numbers on both axes)
+ALIGN_SOURCES = ("Params vs Cycles", "Experiments vs Cycles", "Scatter")
+ALIGN_MODES = ("Off", "Same Y range", "Same X and Y range")
+
+
+def aligned_limits(panels, mode):
+    """For every panel: [(xlim or None, ylim or None)] per plotting axes, or
+    None. Graphs from the same tab whose axis has the same label (the same
+    quantity) get one range: from the lowest to the highest of theirs."""
+    if mode not in ALIGN_MODES[1:]:
+        return [None] * len(panels)
+    groups = {}
+    for p in panels:
+        if p.get("source") not in ALIGN_SOURCES:
+            continue
+        for k, a in enumerate(p.get("axes") or []):
+            groups.setdefault(("y", p["source"], k, a["y"]), []).append(a["ylim"])
+            groups.setdefault(("x", p["source"], k, a["x"]), []).append(a["xlim"])
+
+    def span(key):
+        ls = groups[key]
+        return (min(min(l) for l in ls), max(max(l) for l in ls))
+
+    out = []
+    for p in panels:
+        if p.get("source") not in ALIGN_SOURCES or not p.get("axes"):
+            out.append(None)
+            continue
+        out.append([(span(("x", p["source"], k, a["x"])) if mode == ALIGN_MODES[2] else None,
+                     span(("y", p["source"], k, a["y"])))
+                    for k, a in enumerate(p["axes"])])
+    return out
+
+
+def render_panel_image(fig_bytes, title, w_px, h_px, dpi, font_scale, lims=None):
+    """Un-pickle a stored figure, resize it to the panel size, return RGB array.
+    lims: [(xlim or None, ylim or None)] for its plotting axes (same axes)."""
     fig = pickle.loads(fig_bytes)
+    for ax, (xl, yl) in zip(_data_axes(fig), lims or []):
+        if xl is not None:
+            ax.set_xlim(*xl)
+        if yl is not None:
+            ax.set_ylim(*yl)
     fig.set_dpi(dpi)
     fig.set_size_inches(w_px / dpi, h_px / dpi)
     fig.set_facecolor("white")
@@ -3346,7 +3461,8 @@ def compose_page(panels, cfg, dpi):
         r, c = divmod(k, cols)
         x = m + c * (cw + g)
         y = m + header + r * (ch + g)
-        img = render_panel_image(p["fig"], p["title"], cw, ch, dpi, cfg["font_scale"])
+        img = render_panel_image(p["fig"], p["title"], cw, ch, dpi, cfg["font_scale"],
+                                 lims=p.get("lims"))
         _paste(page, img, x, y, cw, ch)
 
     return Image.fromarray(page)
@@ -3396,12 +3512,13 @@ class AppendixPage:
         self.v_heading = tk.StringVar(master=app, value="")
         self.v_dpi = tk.IntVar(master=app, value=300)
         self.v_title = tk.StringVar(master=app, value="")
+        self.v_align = tk.StringVar(master=app, value=ALIGN_MODES[0])
 
         self._build_tab()
         self._install_topbar_button()
 
         for v in (self.v_page, self.v_rows, self.v_cols, self.v_margin, self.v_gap,
-                  self.v_fscale, self.v_heading):
+                  self.v_fscale, self.v_heading, self.v_align):
             v.trace_add("write", self._schedule_preview)
         self.v_title.trace_add("write", self._on_title_edit)
 
@@ -3433,6 +3550,11 @@ class AppendixPage:
     @staticmethod
     def _capacity(cfg):
         return cfg["rows"] * cfg["cols"]
+
+    def _panels_to_draw(self):
+        """The panels, each with the axis ranges of the 'Same axes' setting."""
+        lims = aligned_limits(self.panels, self.v_align.get())
+        return [dict(p, lims=l) for p, l in zip(self.panels, lims)]
 
     def _num_pages(self, cfg=None):
         cfg = cfg or self._cfg()
@@ -3501,6 +3623,14 @@ class AppendixPage:
         add_row(6, "Page heading", ttk.Entry(sbx, width=22, textvariable=self.v_heading))
         add_row(7, "Save DPI", ttk.Spinbox(sbx, from_=100, to=1200, increment=50,
                                            width=7, textvariable=self.v_dpi))
+        add_row(8, "Same axes", ttk.Combobox(sbx, state="readonly", width=20,
+                                             values=list(ALIGN_MODES), textvariable=self.v_align))
+        ttk.Label(
+            sbx, wraplength=280, foreground="#555",
+            text="Graphs from the same tab with the same axis title (the same parameter) get "
+                 "one range, on every page: from Params vs Cycles, Experiments vs Cycles and "
+                 "Scatter."
+        ).grid(row=9, column=0, columnspan=2, sticky="w", padx=6, pady=(0, 4))
 
         ttk.Label(
             left, wraplength=300, foreground="#555",
@@ -3669,7 +3799,8 @@ class AppendixPage:
             return
 
         title = ax.get_title() or ""
-        self.panels.append({"fig": data, "title": title, "orig": title})
+        self.panels.append({"fig": data, "title": title, "orig": title,
+                            "source": tab_text, "axes": axes_info(fig)})
         i = len(self.panels) - 1
         self.page_idx = i // self._capacity(self._cfg())
         self._refresh_list(select=i)
@@ -3709,7 +3840,7 @@ class AppendixPage:
             self.canvas.draw_idle()
             return
 
-        chunk = self.panels[self.page_idx * cap:(self.page_idx + 1) * cap]
+        chunk = self._panels_to_draw()[self.page_idx * cap:(self.page_idx + 1) * cap]
         try:
             img = compose_page(chunk, cfg, dpi=100)
         except Exception as e:
@@ -3744,8 +3875,9 @@ class AppendixPage:
         self.app.config(cursor="watch")
         self.app.update_idletasks()
         try:
-            pages = [compose_page(self.panels[i:i + cap], cfg, dpi)
-                     for i in range(0, len(self.panels), cap)]
+            panels = self._panels_to_draw()
+            pages = [compose_page(panels[i:i + cap], cfg, dpi)
+                     for i in range(0, len(panels), cap)]
             written = save_page_images(pages, path, dpi)
         except Exception as e:
             messagebox.showerror("Save failed", f"{type(e).__name__}: {e}")
